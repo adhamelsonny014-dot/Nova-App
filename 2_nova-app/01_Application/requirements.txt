@@ -1,0 +1,7 @@
+# Exact versions tested with Python 3.10 (conda env "hci") on Windows.
+mediapipe==1.2.3
+opencv-python==5.1.0.95
+dollarpy==0.1.1
+bleak==3.1.0
+websockets==16.1.1
+winrt-Windows.Devices.Enumeration==3.2.1; sys_platform == "win32"

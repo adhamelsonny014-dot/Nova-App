@@ -1,0 +1,804 @@
+// NOVA web interface: renders the Figma screens and reacts to hub events
+// (hand landmarks, gestures, camera state and Bluetooth sign-in) over a WebSocket.
+const HUB_URL = 'ws://127.0.0.1:8765';
+const ICON_NAMES = ['palm', 'point', 'pinch', 'fist', 'bag', 'menu', 'camera', 'camera-off', 'check', 'warning',
+  'search', 'shield', 'bluetooth', 'chevron', 'arrow-left'];
+const ICONS = {};
+const icon = (name, style = '') => `<span class="icon"${style ? ` style="${style}"` : ''}>${ICONS[name] || ''}</span>`;
+
+const state = {
+  route: 'style', params: {}, history: [], started: false,  // started: gender chosen and signed in
+  user: null, camera: 'off', hand: 'none', pose: 'none', cursor: null, landmarks: null,
+  bt: { devices: [], registered: null },
+  cart: {}, selected: null, justAdded: false,
+  filters: { brands: new Set(), inStock: true, band: false }, staged: null, sort: 0, suggestion: 0,
+  detect: 'searching', signinAt: 0, palmSince: 0,
+};
+let focused = null;
+let ws = null;
+const SORTS = [['Popular', null], ['Price ↑', (a, b) => a.price - b.price], ['Price ↓', (a, b) => b.price - a.price]];
+
+// ---------- building blocks ----------
+function btn(label, ic, { style = 'primary', size = 'lg', action = '', fist = false, block = false, id = '' } = {}) {
+  return `<button class="btn ${style} ${size}${block ? ' block' : ''}" data-focus data-action="${action}"${fist ? ' data-fist' : ''}${id ? ` data-id="${id}"` : ''} data-label="${label}">${icon(ic)}${label}</button>`;
+}
+const badge = (tone, text) => `<span class="badge ${tone}">${text}</span>`;
+const readout = (text, color = '') => `<p class="t-readout"${color ? ` style="color:${color}"` : ''}>${text}</p>`;
+const viewfinder = '<div class="viewfinder"><i></i><i></i><i></i><i></i></div>';
+const handCanvas = (style, fallback = 'assets/pose-open-palm.svg') =>
+  `<div class="hand-slot" style="position:absolute;${style}"><img src="${fallback}" style="width:100%;height:100%" class="hand-fallback"><canvas class="hand-canvas" style="inset:0;width:100%;height:100%"></canvas></div>`;
+
+function titleBlock(crumb, title, lead = '', right = '') {
+  return `<div class="title-block"><div><div class="breadcrumb">${icon('arrow-left')}${crumb}</div><h1 class="t-title">${title}</h1></div>
+    ${lead ? `<p class="lead">${lead}</p>` : ''}<div class="spacer"></div>${right}</div>`;
+}
+
+function productCard(p, { horizontal = false } = {}) {
+  const info = `<div class="meta"><span class="brand">${p.brand}</span>${badge('live', 'In stock')}</div>
+    <p class="t-card">${p.name}</p><p class="t-caption">${p.summary}</p>`;
+  const hint = `<span class="hint">${icon('point')}<span class="hint-text">Point: highlight · Pinch: open</span></span>`;
+  return horizontal
+    ? `<button class="card pcard h" data-focus data-action="product:${p.id}" data-label="${p.name}" data-hint="Highlighted · Pinch to open">
+        <div class="stage">${view3d(p.id, '')}</div>
+        <div class="info">${info}<p class="t-price">${egp(p.price)}</p>${hint}</div></button>`
+    : `<button class="card pcard" data-focus data-action="product:${p.id}" data-label="${p.name}" data-hint="Highlighted · Pinch to open">
+        <div class="stage">${view3d(p.id, '')}</div><div class="stack gap-4" style="padding:0 4px">${info}</div>
+        <p class="t-price" style="padding:0 4px">${egp(p.price)}</p>${hint}</button>`;
+}
+
+function mini(p, extra = '') {
+  return `<div class="row" style="justify-content:flex-start;gap:16px">
+    <div style="width:120px;height:120px;border-radius:14px;background:var(--sunken);display:grid;place-items:center;flex:none">${view3d(p.id, 'width:110px;height:92px')}</div>
+    <div class="stack gap-4" style="flex:1"><div class="meta"><span class="brand">${p.brand}</span>${extra}</div>
+    <p class="t-headline">${p.name}</p><p class="t-price">${egp(p.price)}</p><p class="t-caption">${p.summary}</p></div></div>`;
+}
+
+function steps(items) {
+  return items.map(([n, title, sub, done]) =>
+    `<div class="step${done ? ' done' : ''}"><span class="num">${done ? icon('check') : n}</span><div><p class="t-strong">${title}</p><p class="t-caption">${sub}</p></div></div>`).join('');
+}
+
+function progress(current) {
+  const names = ['Cart', 'Review', 'Confirm', 'Done'];
+  return `<div class="card pad stack gap-16">${readout('Checkout progress')}<div class="row">${steps(names.map((n, i) =>
+    [`0${i + 1}`, n, i < current ? 'Done' : i === current ? 'Current step' : 'Next', i < current]))}</div></div>`;
+}
+
+function filterPanel(products) {
+  const f = state.staged || state.filters;
+  const brands = [...new Set(products.map((p) => p.brand))];
+  const chip = (on, label, action) => `<button class="chip${on ? ' on' : ''}" data-focus data-action="${action}" data-label="${label}">${on ? icon('check') : ''}${label}</button>`;
+  return `<aside class="card stack gap-16" style="padding:20px;align-self:start">${readout('Gesture filters')}
+    <div class="stack gap-8"><p class="t-caption">Brand · point then pinch</p><div style="display:flex;flex-wrap:wrap;gap:8px">${brands.map((b) => chip(f.brands.has(b), b, `brand:${b}`)).join('')}</div></div>
+    <div class="stack gap-8"><p class="t-caption">Stock · focus + pinch</p><div>${chip(f.inStock, 'In stock only', 'instock')}</div></div>
+    <div class="stack gap-8"><p class="t-caption">Price band · point + pinch</p><div>${chip(f.band, 'EGP 1,000–6,000', 'band')}</div></div>
+    ${btn('Pinch to apply filters', 'pinch', { style: 'secondary', size: 'md', action: 'apply-filters', block: true })}</aside>`;
+}
+
+function applyFilters(list) {
+  const f = state.filters;
+  let out = list.filter((p) => (!f.brands.size || f.brands.has(p.brand)) && (!f.band || (p.price >= 1000 && p.price <= 6000)));
+  const sort = SORTS[state.sort][1];
+  return sort ? [...out].sort(sort) : out;
+}
+
+function resultGrid(list, total, label) {
+  const tools = `<div class="row" style="gap:12px">${badge('neutral', label)}${btn(`Sort: ${SORTS[state.sort][0]} · pinch to cycle`, 'pinch', { style: 'secondary', size: 'md', action: 'sort' })}</div>`;
+  const grid = list.length
+    ? `<div class="grid-2" style="align-content:start">${list.map((p) => productCard(p, { horizontal: true })).join('')}</div>`
+    : `<div class="card pad stack gap-8" style="align-self:start"><p class="t-card">No products match</p><p class="t-caption">Change the filters, then pinch “Apply filters”.</p></div>`;
+  return { tools, body: `<div style="display:grid;grid-template-columns:280px 1fr;gap:24px">${filterPanel(total)}${grid}</div>` };
+}
+
+// ---------- screens (Figma frames; simple.js replaces the ones of the same name) ----------
+const SCREENS = {
+  // 01 · Welcome / Gesture Setup
+  welcome: {
+    hint: 'Point at your phone · Pinch to sign in',
+    render() {
+      const on = state.camera === 'on';
+      // Unnamed BLE devices change their address every few minutes, so only named devices can be an ID.
+      const devices = state.bt.devices.filter((d) => d.name).slice(0, 6);
+      const list = devices.length
+        ? `<div class="grid-2" style="gap:8px">${devices.map((d) => `<button class="chip" style="min-width:0" data-focus data-action="choose:${d.address.replace(/:/g, '-')}" data-label="${d.name}">
+            ${icon('bluetooth')}<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${d.name}</span>${d.userId ? badge('live', 'Registered') : ''}</button>`).join('')}</div>`
+        : '<p class="t-caption">Looking for nearby Bluetooth devices… Open your phone\'s Bluetooth settings so it is visible.</p>';
+      return `<div class="screen stack gap-24">
+        <div style="display:grid;grid-template-columns:600px 1fr;gap:48px;height:500px">
+          <div class="stack gap-16" style="justify-content:flex-end">
+            ${readout('Smart electronics · Gaming · Computing')}
+            <h1 class="t-display">Shop hands-free<br>with NOVA</h1>
+            <p style="font-size:18px;line-height:28px" class="muted">Explore everyday electronics using simple hand gestures. Show a supported device to the camera to discover matching products.</p>
+            <div class="card stack gap-12" style="padding:20px 24px;margin-top:4px">
+              <div class="row"><div><p class="t-card">Sign in with your phone</p><p class="t-caption">Point at your phone in the list, then pinch. Next time, sign-in is automatic.</p></div>
+                ${btn('Scan again · Pinch', 'bluetooth', { style: 'secondary', size: 'md', action: 'rescan' })}</div>
+              ${list}
+            </div>
+          </div>
+          <div class="night" style="height:500px">
+            <div class="glow" style="left:-30px;top:60px"></div>${viewfinder}
+            <div class="chip-night" style="position:absolute;left:48px;top:44px">${icon(on ? 'camera' : 'camera-off')}${on ? 'Camera on · Video never recorded' : 'Camera starting…'}</div>
+            ${handCanvas('left:44px;top:72px;width:350px;height:400px')}
+            <div class="stack gap-12" style="position:absolute;left:384px;top:119px;width:272px">
+              ${readout('How NOVA sees you', 'var(--glow)')}<h2 class="t-title">Your hand is the controller</h2>
+              <p style="color:var(--on-night-2)">The camera maps 21 points on your hand. Pointing only highlights — nothing is selected until your thumb and index meet in a pinch.</p>
+            </div>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:880px 1fr;gap:16px">
+          <div class="card pad stack gap-16">${readout('How the session starts')}<div class="row">${steps([
+            ['1', 'Point at your phone', 'In the list of nearby devices', false], ['2', 'Pinch to sign in', 'Bluetooth links your account', false], ['3', 'Shop with gestures', 'Next time, sign-in is automatic', false]])}</div></div>
+          <div class="card pad row" style="justify-content:flex-start;gap:16px;align-items:flex-start">
+            <span style="width:52px;height:52px;border-radius:14px;background:var(--action-subtle);color:var(--action);display:grid;place-items:center;flex:none">${icon('shield')}</span>
+            <div class="stack gap-4">${readout('Privacy')}<p class="t-card">Video is never recorded</p><p class="t-caption">Only your hand points are used. The product camera shows live video on this computer only.</p></div></div>
+        </div></div>`;
+    },
+  },
+
+  // 01B · Bluetooth Sign-in
+  signin: {
+    hint: 'Bluetooth sign-in in progress',
+    render() {
+      const u = state.user || {};
+      const camOn = state.camera === 'on';
+      return `<div class="screen">${titleBlock('Session start · Bluetooth sign-in', 'Signing in over Bluetooth', 'Your trusted phone is recognized and signs you in automatically. No taps or gestures needed.')}
+        <div class="split" style="grid-template-columns:640px 1fr">
+          <div class="night" style="background:radial-gradient(circle at 50% 50%, #4c2ee0 0%, #2a1a8a 35%, #110e26 75%)">
+            ${[150, 220, 290].map((r) => `<div style="position:absolute;left:50%;top:48%;width:${r * 2}px;height:${r * 2}px;margin:-${r}px 0 0 -${r}px;border:1.5px dashed rgba(161,144,255,.35);border-radius:50%"></div>`).join('')}
+            <img src="assets/ill-phone.svg" style="position:absolute;left:176px;top:150px;width:288px;height:240px" alt="">
+            <div class="chip-night" style="position:absolute;left:48px;top:46px">${icon('bluetooth')}Bluetooth · ${camOn ? 'Connected' : 'Connecting'}</div>
+            <span class="tag" style="position:absolute;right:48px;top:44px;background:var(--warning-subtle);color:var(--warning)">${icon('bluetooth')}Trusted phone detected</span>
+            <div class="caption-night row" style="position:absolute;left:110px;right:110px;bottom:40px;justify-content:center">${icon('bluetooth', 'color:var(--flare)')}<span>${camOn ? 'Camera on · Gesture controls are starting' : 'Gesture controls activate when the camera is ready.'}</span></div>
+          </div>
+          <div class="card pad stack gap-16" style="align-self:start">
+            <div class="row" style="justify-content:flex-start;gap:14px"><span style="width:48px;height:48px;border-radius:14px;background:var(--warning-subtle);color:var(--warning);display:grid;place-items:center">${icon('bluetooth')}</span>
+              <div><p class="t-card">Trusted phone recognized</p><p class="muted">Signing in ${u.name || ''} with ${u.device || 'your phone'}…</p></div></div>
+            <div>${badge('live', 'Connecting automatically · No action needed')}</div>
+            <p class="t-caption">If your phone isn't found, the store keeps waiting. Nothing to tap or click.</p>
+            <div class="divider"></div>${readout('Bluetooth session start')}
+            <div class="grid-2">${steps([['01', 'Phone linked beforehand', 'Set up before the session', true], ['02', 'Automatic recognition', `User ID ${u.userId || '—'}`, true],
+              ['03', 'Camera starts', camOn ? 'Camera is on' : 'Right after sign-in', camOn], ['04', 'Hands-free control', 'Gestures control the store', false]])}</div>
+            <div class="note neutral" style="align-items:center">${badge('live', 'Camera starts after sign-in')}<p class="t-caption" style="color:var(--content)">Bluetooth signs you in first; the camera starts automatically after.</p></div>
+          </div></div></div>`;
+    },
+  },
+
+  // 01C · Session Ready
+  ready: {
+    hint: 'Show an open palm to start',
+    render() {
+      const u = state.user || {};
+      const live = state.hand === 'tracked';
+      return `<div class="screen">${titleBlock('Session ready', 'Session ready', `Signed in as ${u.name || 'you'} with your trusted phone. The camera is on and ready to detect your hand.`)}
+        <div class="split" style="grid-template-columns:640px 1fr">
+          <div class="night">
+            <div class="glow" style="left:110px;top:90px"></div>
+            ${live ? handCanvas('left:120px;top:90px;width:400px;height:400px') : '<img src="assets/ill-phone.svg" style="position:absolute;left:176px;top:150px;width:288px;height:240px" alt="">'}
+            <div class="chip-night" style="position:absolute;left:48px;top:46px">${icon('bluetooth')}Bluetooth sign-in · Completed</div>
+            <span class="tag live" style="position:absolute;right:48px;top:44px">${icon('check')}Signed in</span>
+            <div class="caption-night row" style="position:absolute;left:130px;right:130px;bottom:40px;justify-content:center">${icon(live ? 'palm' : 'check', 'color:var(--flare)')}<span>${live ? 'Hand detected · Hold an open palm' : 'Camera ready · Waiting for your hand'}</span></div>
+          </div>
+          <div class="card pad stack gap-16" style="align-self:start">
+            <div class="row" style="justify-content:flex-start;gap:14px"><span style="width:48px;height:48px;border-radius:14px;background:var(--live-subtle);color:var(--live);display:grid;place-items:center">${icon('check')}</span>
+              <div><p class="t-card">${live ? 'Hand detected · Hold an open palm' : 'Camera ready · Waiting for your hand'}</p><p class="muted">Bluetooth sign-in started the session. Camera and hand gestures are now on.</p></div></div>
+            ${btn('Open palm gesture · Start browsing', 'palm', { action: 'go:home', block: true, id: 'start' })}
+            <p class="t-caption">Show an open palm to the camera and hold it for a moment to begin.</p>
+            <div class="divider"></div>${readout('Session start')}
+            <div class="grid-2">${steps([['', 'Phone connected', 'Trusted phone recognized', true], ['', 'Signed in', `Account ${u.userId || ''} matched`, true],
+              ['', 'Camera active', 'Ready to detect your hand', state.camera === 'on'], ['', 'Privacy', 'Camera video is never recorded', true]])}</div>
+          </div></div></div>`;
+    },
+    frame() {
+      // Holding an open palm for 0.6 s starts browsing (the "Open palm gesture · Start browsing" step).
+      if (state.pose === 'palm') {
+        state.palmSince = state.palmSince || performance.now();
+        if (performance.now() - state.palmSince > 600) { state.palmSince = 0; go('home'); }
+      } else state.palmSince = 0;
+    },
+  },
+
+  // 02 · Home / Gesture Browse
+  home: {
+    hint: 'Move palm to browse',
+    render() {
+      return `<div class="screen" style="display:grid;grid-template-columns:664px 1fr;grid-template-rows:324px auto auto;gap:20px 24px">
+        <div class="night" style="padding:32px 36px">
+          <div class="glow" style="left:392px;top:-30px"></div>
+          ${view3d('headphones', 'position:absolute;left:340px;top:0;width:324px;height:324px')}
+          <div class="stack gap-12" style="position:relative;width:360px">
+            ${readout('NOVA online store / Egypt', 'var(--glow)')}
+            <h1 class="t-title">Your next upgrade starts here.</h1>
+            <p style="color:var(--on-night-2);width:340px">Shop trusted tech brands with clear specs, local EGP pricing and stock status.</p>
+            <div style="height:8px"></div>
+            <div>${btn('Browse headphones · Pinch', 'pinch', { style: 'on-night', action: 'cat:headphones' })}</div>
+          </div></div>
+        <div class="stack gap-12">
+          <div class="stack gap-4">${readout('Shop by category')}<div class="row" style="align-items:flex-end"><h2 class="t-headline">Gear for work, study &amp; play</h2><p class="t-caption">Headsets, keyboards, displays and everyday essentials.</p></div></div>
+          <div class="grid-2" style="gap:12px">${CATEGORIES.map((c) => `<button class="card cat-tile" data-focus data-action="cat:${c.id}" data-label="${c.name}">
+            <span class="stage">${view3d(c.id, '')}</span><span class="txt"><span class="t-card" style="display:block">${c.name}</span><span class="t-caption">${c.sub}</span></span>${icon('chevron')}</button>`).join('')}</div>
+        </div>
+        <div class="row" style="grid-column:1/3"><h2 class="t-headline">Popular right now</h2>
+          ${btn('Search: Headphones · Pinch', 'search', { style: 'secondary', size: 'md', action: 'search:0' })}
+          <span class="hint">${icon('point')}Product catalogue · browse by hand</span></div>
+        <div class="grid-4" style="grid-column:1/3">${POPULAR.map((id) => productCard(product(id))).join('')}</div></div>`;
+    },
+  },
+
+  // 03 · Category / Product Focus
+  category: {
+    hint: 'Point to highlight · Pinch to open',
+    render({ cat }) {
+      const c = CATEGORIES.find((x) => x.id === cat) || CATEGORIES[0];
+      const all = PRODUCTS.filter((p) => p.cat === c.id);
+      const list = applyFilters(all);
+      const { tools, body } = resultGrid(list, all, `${list.length} product${list.length === 1 ? '' : 's'}`);
+      return `<div class="screen">${titleBlock(`Home / ${c.name}`, c.name, c.lead, tools)}${body}</div>`;
+    },
+  },
+
+  // 04 · Search Results / Gesture Search
+  search: {
+    hint: 'Pinch: next suggestion',
+    render() {
+      const q = SEARCH_SUGGESTIONS[state.suggestion];
+      const all = PRODUCTS.filter((p) => `${p.name} ${p.cat} ${p.type} ${p.summary}`.toLowerCase().includes(q.replace(/s$/, '')));
+      const list = applyFilters(all);
+      const { tools, body } = resultGrid(list, all, `${list.length} result${list.length === 1 ? '' : 's'} for “${q}”`);
+      return `<div class="screen">${titleBlock('Home / Search results', `${q[0].toUpperCase() + q.slice(1)} results`, '', tools)}
+        <button class="card row" data-focus data-action="suggest" data-label="Next suggestion" style="width:640px;height:56px;padding:0 12px 0 22px;margin:-8px 0 20px;border-radius:999px">
+          <span class="row" style="gap:12px">${icon('search')}<span>Suggested search: ${q} · no typing</span></span>
+          <span class="chip-night" style="background:var(--night)">${icon('pinch', 'color:var(--flare)')}Pinch: next suggestion</span></button>
+        ${body}</div>`;
+    },
+  },
+
+  // 07 · Selection Confirmation
+  confirm: {
+    hint: 'Pinch confirms · Fist returns',
+    render({ id }) {
+      const p = product(id);
+      return `<div class="screen">${titleBlock('Home / Camera recognition / Confirm selection', 'Confirm your selection', 'Review the suggested catalogue match. Pinch confirms your selection.')}
+        <div class="split" style="grid-template-columns:760px 1fr">
+          <div class="night">${viewfinder}
+            <div class="chip-night" style="position:absolute;left:48px;top:46px">Camera active · Video not recorded</div>
+            <div style="position:absolute;left:90px;top:150px;width:352px;height:304px;border:2px solid var(--glow);border-radius:22px">${view3d(p.id, 'position:absolute;left:20px;top:20px;width:312px;height:260px')}</div>
+            <span class="tag accent" style="position:absolute;left:90px;top:110px">${icon('pinch')}Suggested match · Pinch to confirm</span>
+            ${handCanvas('left:470px;top:150px;width:252px;height:288px')}
+            <div class="caption-night" style="position:absolute;left:184px;bottom:46px">Suggested match · Camera video is not recorded.</div>
+          </div>
+          <div class="card pad stack gap-16">
+            ${mini(p, badge('action', 'Suggested'))}
+            <div><p class="t-card">Is this the right product?</p><p class="muted">Check the model and price. Confirm only if the catalogue match is correct.</p></div>
+            ${readout('Gesture controls', 'var(--secondary)')}
+            <div class="gesture-line"><span class="tile">${icon('pinch')}</span>Pinch fingers · Confirm this selection</div>
+            <div class="gesture-line"><span class="tile">${icon('fist')}</span>Closed fist · Return to camera</div>
+            <div class="spacer"></div>
+            ${btn('Confirm selection · Pinch', 'pinch', { action: `selected:${p.id}`, block: true })}
+            ${btn('Return to camera · Closed fist', 'fist', { style: 'secondary', action: 'back', fist: true, block: true })}
+            <p class="t-caption">Pinch confirms the suggested match. Continue to the cart only after confirming selection.</p>
+          </div></div></div>`;
+    },
+  },
+
+  // 07B · Selection Confirmed
+  selected: {
+    hint: 'Pinch recognized · Selected',
+    render({ id }) {
+      const p = product(id);
+      return `<div class="screen">${titleBlock('Home / Selection confirmed', 'Selection confirmed', `Pinch recognized. ${p.name} is now your selected product.`)}
+        <div class="split" style="grid-template-columns:760px 1fr">
+          <div class="night">${viewfinder}
+            <div class="chip-night" style="position:absolute;left:48px;top:46px">${icon('pinch', 'color:var(--flare)')}Pinch recognized</div>
+            <span class="tag live" style="position:absolute;left:70px;top:170px">${icon('check')}Selected</span>
+            ${view3d(p.id, 'position:absolute;left:70px;top:210px;width:240px;height:200px')}
+            ${handCanvas('left:360px;top:70px;width:336px;height:384px', 'assets/pose-pinch-nova.svg')}
+            <div class="caption-night" style="position:absolute;left:144px;right:144px;bottom:46px;text-align:center">Confirmed by your pinch — detection alone never selects.</div>
+          </div>
+          <div class="card pad stack gap-16">
+            <div class="note live" style="padding:12px 14px;align-items:center">${icon('check')}<span class="t-label">Confirmed · ${p.name} selected</span></div>
+            ${mini(p, badge('live', 'Selected'))}
+            <div><p class="t-card">You selected this product</p><p class="muted">The selection was confirmed only after your pinch gesture was recognized.</p></div>
+            ${readout('What next?', 'var(--secondary)')}
+            <div class="gesture-line"><span class="tile">${icon('pinch')}</span>Point to focus · Pinch to go to cart</div>
+            <div class="gesture-line"><span class="tile">${icon('fist')}</span>Closed fist · Undo selection</div>
+            <div class="spacer"></div>
+            <div style="display:grid;grid-template-columns:1fr 223px;gap:12px">${btn('Go to cart · Pinch', 'bag', { action: `add:${p.id}` })}${btn('Undo · Closed fist', 'fist', { style: 'secondary', action: 'undo', fist: true })}</div>
+            <p class="t-caption">Next: your cart. The product is added only after your pinch confirmation.</p>
+          </div></div></div>`;
+    },
+  },
+
+  // 08 · Shopping Cart
+  cart: {
+    hint: 'Pinch to adjust',
+    render() {
+      const lines = Object.entries(state.cart);
+      const count = lines.reduce((s, [, q]) => s + q, 0);
+      const total = lines.reduce((s, [id, q]) => s + product(id).price * q, 0);
+      const last = lines.length ? product(lines[lines.length - 1][0]) : null;
+      const left = lines.length ? `
+        ${state.justAdded && last ? `<div class="note live" style="align-items:center">${icon('check')}<span class="t-label">${last.name} added · Cart (${count}) · ${egp(total)}. Pinch −/+ to adjust or focus Remove and pinch.</span></div>` : ''}
+        ${lines.map(([id, q]) => { const p = product(id); return `<div class="card row" style="padding:22px;gap:24px">
+          <div style="width:150px;height:150px;border-radius:14px;background:var(--sunken);display:grid;place-items:center;flex:none">${view3d(p.id, 'width:138px;height:115px')}</div>
+          <div class="stack gap-4" style="flex:1">${readout(CATEGORIES.find((c) => c.id === p.cat).name, 'var(--secondary)')}<p class="t-headline">${p.name}</p><p class="t-caption">${p.type} · ${p.summary}</p><div style="margin-top:8px">${badge('live', 'In stock · Free shipping')}</div></div>
+          <div class="stack gap-12" style="align-items:flex-end"><p class="t-headline" style="font-weight:700">${egp(p.price * q)}</p>
+            <div class="row" style="gap:4px;padding:4px;border-radius:999px;border:1.5px solid var(--border)">
+              <button class="btn secondary md" style="width:44px;padding:0;border:0;font-size:22px" data-focus data-action="qty:${id}:-1" data-label="Decrease ${p.name}">−</button>
+              <span class="t-card" style="width:44px;text-align:center">${q}</span>
+              <button class="btn secondary md" style="width:44px;padding:0;border:0;font-size:22px" data-focus data-action="qty:${id}:1" data-label="Increase ${p.name}">+</button></div>
+            ${btn('Remove · Pinch', 'pinch', { style: 'secondary', size: 'md', action: `remove:${id}` })}</div></div>`; }).join('')}
+        <span class="chip-night" style="background:var(--night);align-self:flex-start">${icon('palm', 'color:var(--flare)')}Palm focus: −/+ or Remove · pinch to act</span>`
+        : `<div class="card pad stack gap-12"><p class="t-card">Your cart is empty</p><p class="muted">Select a product and confirm it with a pinch to add it here.</p><div>${btn('Browse headphones · Pinch', 'pinch', { action: 'cat:headphones' })}</div></div>`;
+      return `<div class="screen">${titleBlock('Home / Cart', 'Shopping cart', `${count} product${count === 1 ? '' : 's'} · Open palm moves focus; pinch selects a product or control.`)}
+        <div style="display:grid;grid-template-columns:860px 1fr;gap:24px">
+          <div class="stack gap-16">${left}${progress(0)}</div>
+          <div class="card pad stack gap-16" style="align-self:start">${readout('Order summary')}
+            <div class="row"><span>Subtotal (${count} item${count === 1 ? '' : 's'})</span><b>${egp(total)}</b></div>
+            <div class="row"><span>Delivery</span><b style="color:var(--live)">Free</b></div><div class="divider"></div>
+            <div class="row"><span>Total</span><span class="t-headline" style="font-weight:700">${egp(total)}</span></div>
+            <p class="t-caption">Focus an action with an open palm, pinch to activate.</p>
+            ${lines.length ? btn('Review order · Pinch', 'pinch', { action: 'go:review', block: true }) : ''}
+            ${btn('Back to products · Closed fist', 'fist', { style: 'secondary', action: 'back', fist: true, block: true })}</div></div></div>`;
+    },
+    enter() { setTimeout(() => { state.justAdded = false; }, 0); },
+  },
+
+  // 09 · Order Review
+  review: {
+    hint: 'Pinch to continue',
+    render() {
+      const lines = Object.entries(state.cart);
+      const total = lines.reduce((s, [id, q]) => s + product(id).price * q, 0);
+      return `<div class="screen">${titleBlock('Home / Cart / Order review', 'Review your order', 'Check products and total. This is a simulated checkout; no payment is collected.')}
+        <div style="display:grid;grid-template-columns:860px 1fr;gap:24px">
+          <div class="stack gap-16"><div class="card pad stack gap-16">${readout('Your order')}
+            ${lines.map(([id, q]) => { const p = product(id); return `<div class="row"><div class="row" style="gap:20px"><div style="width:120px;height:120px;border-radius:14px;background:var(--sunken);display:grid;place-items:center">${view3d(p.id, 'width:108px;height:90px')}</div>
+              <div><p class="t-card">${p.name} · Qty ${q}</p><p class="t-caption">${p.type} · ${p.summary}</p></div></div><span class="t-headline" style="font-weight:700">${egp(p.price * q)}</span></div>`; }).join('')}
+            <div class="divider"></div><div class="row"><span>Delivery</span><b style="color:var(--live)">Free</b></div><div class="divider"></div>
+            <div class="row"><span>Order total</span><span class="t-title">${egp(total)}</span></div>
+            <div>${badge('neutral', 'Simulated checkout · No payment collected')}</div></div>${progress(1)}</div>
+          <div class="card pad stack gap-16" style="align-self:start">${readout('Next step')}
+            <div class="note live">${icon('check')}<div><p class="t-label">Ready for confirmation</p><p class="t-caption" style="color:var(--live)">Pinch continues to order confirmation. Cart remains unchanged until you confirm.</p></div></div>
+            ${btn('Continue to confirm · Pinch', 'pinch', { action: 'go:confirmOrder', block: true })}
+            ${btn('Back to cart · Closed fist', 'fist', { style: 'secondary', action: 'back', fist: true, block: true })}</div></div></div>`;
+    },
+  },
+
+  // 11 · Confirm Order
+  confirmOrder: {
+    hint: 'Pinch confirms · Fist cancels',
+    render() {
+      const lines = Object.entries(state.cart);
+      const count = lines.reduce((s, [, q]) => s + q, 0);
+      const total = lines.reduce((s, [id, q]) => s + product(id).price * q, 0);
+      return `<div class="screen"><div class="breadcrumb">${icon('arrow-left')}Home / Cart / Order review / Confirm</div>
+        <div class="card" style="display:grid;grid-template-columns:380px 1fr;width:1000px;height:600px;margin:20px auto 0;overflow:hidden;border-radius:32px;box-shadow:0 24px 48px rgba(23,20,43,.12)">
+          <div class="night" style="border-radius:0;background:radial-gradient(circle at 50% 50%, #4c2ee0 0%, #2a1a8a 40%, #110e26 85%)">
+            ${handCanvas('left:44px;top:96px;width:294px;height:336px')}
+            <div class="chip-night" style="position:absolute;left:32px;top:32px">${icon('pinch', 'color:var(--flare)')}Pinch-ready</div>
+            <div class="caption-night stack" style="position:absolute;left:32px;bottom:32px"><span>Pinch · Confirm order</span><span style="color:var(--on-night-2)">Closed fist · Cancel</span></div></div>
+          <div class="stack gap-16" style="padding:72px 48px 48px">${readout('Confirm order')}<h1 class="t-title">Place this simulated order?</h1>
+            <p class="muted" style="font-size:18px;line-height:28px">Confirming ${count} product${count === 1 ? '' : 's'} totalling ${egp(total)}.<br>No payment or delivery will take place.</p>
+            ${lines.map(([id, q]) => { const p = product(id); return `<div class="row" style="background:var(--sunken);border-radius:14px;padding:12px 16px 12px 12px"><div class="row" style="gap:14px"><span style="width:64px;height:64px;border-radius:10px;background:var(--raised);display:grid;place-items:center">${view3d(p.id, 'width:58px;height:48px')}</span><span class="t-strong">${p.name} · Qty ${q}</span></div><span class="t-price">${egp(p.price * q)}</span></div>`; }).join('')}
+            <div class="note live" style="padding:12px 14px;align-items:center">${icon('check')}<span class="t-label">Gesture recognized · Pinch confirms; closed fist cancels.</span></div>
+            <div class="grid-2" style="gap:12px">${btn('Confirm order · Pinch', 'pinch', { action: 'place-order' })}${btn('Cancel · Closed fist', 'fist', { style: 'secondary', action: 'back', fist: true })}</div>
+          </div></div></div>`;
+    },
+  },
+
+  // 12 · Order Success
+  success: {
+    hint: 'Pinch to return home',
+    render() {
+      const o = state.lastOrder || { count: 0, total: 0 };
+      return `<div class="screen"><div class="breadcrumb" style="margin-bottom:24px">${icon('arrow-left')}Home / Simulated order complete</div>
+        <div style="display:grid;grid-template-columns:560px 1fr;gap:24px">
+          <div class="night" style="height:660px"><div class="glow" style="left:70px;top:90px"></div>
+            <div style="position:absolute;left:220px;top:240px;width:120px;height:120px;border-radius:50%;background:var(--live);color:#fff;display:grid;place-items:center;box-shadow:0 0 0 18px rgba(10,118,80,.25)">${icon('check', 'width:64px;height:64px')}</div>
+            <div class="caption-night row" style="position:absolute;left:77px;right:77px;bottom:40px;gap:10px">${icon('palm', 'color:var(--flare)')}Open palm to focus Return home, then pinch.</div></div>
+          <div class="card stack gap-16" style="padding:41px;align-self:start">${readout('Simulated order')}<h1 class="t-title">Order simulated successfully</h1>
+            <div>${badge('live', 'Order placed · Simulated')}</div>
+            <p class="t-headline">${o.count} product${o.count === 1 ? '' : 's'} · Total ${egp(o.total)}</p>
+            <p class="muted">Prototype only — no real payment was collected and no delivery occurred.</p>
+            ${btn('Return home · Pinch', 'pinch', { action: 'home-reset', block: true })}
+            <div class="stack gap-12" style="margin-top:8px">${readout('Checkout progress')}<div class="row">${steps(['Cart', 'Review', 'Confirm', 'Done'].map((n) => ['', n, 'Done', true]))}</div></div>
+          </div></div></div>`;
+    },
+  },
+
+  // 13 · Feedback and Recovery (reference sheet of every feedback state)
+  states: {
+    hint: 'Feedback states',
+    render() {
+      const cards = [['live', 'check', 'Cart updated', 'Product added · Cart (1)', 'Pinch added the item; feedback clears automatically.'],
+        ['warning', 'warning', 'Gesture not recognized', 'I didn’t recognize that gesture. Try again.', 'Swipe with an open palm, point to highlight, pinch to select; a closed fist cancels.'],
+        ['action', 'camera', 'Object detected · Tracking', 'Possible match shown', 'The object match is only a suggestion; pinch confirms selection.'],
+        ['warning', 'warning', 'Object not detected', 'No supported product is in view.', 'Reposition the product in view and retry. Closed fist returns; cart is unchanged.'],
+        ['live', 'check', 'Quantity updated', 'Quantity and total updated', 'Pinch − / + updates quantity and total immediately.'],
+        ['neutral', 'bluetooth', 'Waiting for your phone', 'Camera and gestures start when your trusted phone is detected.', 'Nothing to tap or click.'],
+        ['live', 'pinch', 'Product selection confirmed', 'Pinch recognized · product selected.', 'The match is confirmed only after the user reviews and pinches.'],
+        ['warning', 'palm', 'No hand detected', 'Show an open palm to the camera.', 'Tracking pauses until a hand is back in view. Cart contents are preserved.']];
+      return `<div class="screen">${titleBlock('Interaction states / Feedback and recovery', 'Interaction feedback states', 'Each state appears live in the store as a message or in the header status.')}
+        <div class="grid-4">${cards.map(([tone, ic, h, t, s]) => `<div class="toast ${tone}" style="width:auto;animation:none;box-shadow:none"><div class="head"><span class="tile">${icon(ic)}</span>${readout(h, 'var(--secondary)')}</div><p class="t-strong">${t}</p><p class="t-caption">${s}</p></div>`).join('')}</div>
+        <div style="margin-top:24px">${btn('Back · Closed fist', 'fist', { style: 'secondary', action: 'back', fist: true })}</div></div>`;
+    },
+  },
+  ...SIMPLE_SCREENS,
+};
+
+// ---------- actions ----------
+const ACTIONS = {
+  go: (r) => go(r),
+  back: () => back(),
+  cat: (cat) => go('category', { cat }),
+  rotate: (id) => setRotating(id),
+  theme: (t) => {
+    saveTheme(t); state.history = [];
+    if (state.started) return go('home');
+    if (!state.user) return go('welcome');  // sign in next
+    state.signinAt = performance.now(); go('signin'); readyWhenCameraOn();
+  },
+  product: (id) => go('product', { id }),
+  camera: (id) => go('camera', { id }),
+  confirm: (id) => go('confirm', { id }),
+  select: (id) => { state.selected = id; go('selected', { id }); },
+  selected: (id) => { state.selected = id; go('selected', { id }); },
+  undo: () => { state.selected = null; toast('neutral', 'arrow-left', 'Selection undone', 'Nothing was added to your cart.'); back(); },
+  add: (id) => {
+    state.cart[id] = (state.cart[id] || 0) + 1; state.justAdded = true;
+    toast('live', 'check', 'Cart updated', `${product(id).name} added · Cart (${cartCount()})`);
+    go('cart');
+  },
+  qty: (id, d) => {
+    const q = (state.cart[id] || 0) + Number(d);
+    if (q <= 0) return ACTIONS.remove(id);
+    state.cart[id] = q; render();
+    toast('live', 'check', 'Quantity updated', `${product(id).name} · Qty ${q} · Total ${egp(cartTotal())}`);
+  },
+  remove: (id) => { delete state.cart[id]; render(); toast('neutral', 'check', 'Item removed', 'Cart count and total recalculated.'); },
+  'place-order': () => { tellActivity('bought', Object.keys(state.cart)); state.lastOrder = { count: cartCount(), total: cartTotal() }; state.cart = {}; state.history = []; go('success'); },
+  choose: (addr) => {
+    const d = state.bt.devices.find((x) => x.address === addr.replace(/-/g, ':'));
+    if (!d) return;
+    send({ type: 'command', cmd: 'bt_choose', address: d.address, name: d.name, rssi: d.rssi });
+    toast('action', 'bluetooth', 'Signing in', `Linking ${d.name} over Bluetooth…`);
+  },
+  rescan: () => { send({ type: 'command', cmd: 'bt_scan' }); toast('neutral', 'bluetooth', 'Scanning', 'Looking for nearby Bluetooth devices…'); },
+  'home-reset': () => { state.history = []; go('home'); },
+  search: (i) => { state.suggestion = Number(i) || 0; go('search'); },
+  suggest: () => { state.suggestion = (state.suggestion + 1) % SEARCH_SUGGESTIONS.length; render(); },
+  sort: () => { state.sort = (state.sort + 1) % SORTS.length; render(); },
+  brand: (b) => { stage(); state.staged.brands.has(b) ? state.staged.brands.delete(b) : state.staged.brands.add(b); render(); },
+  instock: () => { stage(); state.staged.inStock = !state.staged.inStock; render(); },
+  band: () => { stage(); state.staged.band = !state.staged.band; render(); },
+  'apply-filters': () => { if (state.staged) state.filters = state.staged; state.staged = null; render(); toast('live', 'check', 'Filters applied', 'The product list is updated.'); },
+  guide: () => openGuide(),
+  'close-guide': () => closeGuide(),
+};
+const stage = () => { state.staged ||= { ...state.filters, brands: new Set(state.filters.brands) }; };
+const cartCount = () => Object.values(state.cart).reduce((a, b) => a + b, 0);
+const cartTotal = () => Object.entries(state.cart).reduce((s, [id, q]) => s + product(id).price * q, 0);
+
+function run(el) {
+  if (!el) return;
+  el.classList.remove('pressed'); void el.offsetWidth; el.classList.add('pressed');
+  const [name, ...args] = (el.dataset.action || '').split(':');
+  setTimeout(() => ACTIONS[name] && ACTIONS[name](...args), 120);  // let the press feedback show first
+}
+
+// ---------- navigation ----------
+function go(route, params = {}) {
+  if (route === 'home') state.started = true;
+  state.rotating = null;
+  if (state.route !== route || JSON.stringify(params) !== JSON.stringify(state.params)) state.history.push([state.route, state.params]);
+  state.route = route; state.params = params; state.staged = null; focused = null;
+  SCREENS[route].enter && SCREENS[route].enter(params);
+  render();
+}
+function back() {
+  state.rotating = null;
+  const signedIn = ['welcome', 'signin', 'ready'];
+  const prev = state.history.pop();
+  if (!prev || signedIn.includes(prev[0])) { if (state.route !== 'home') { state.route = 'home'; state.params = {}; render(); } return; }
+  [state.route, state.params] = prev; focused = null; state.staged = null;
+  SCREENS[state.route].enter && SCREENS[state.route].enter(state.params);
+  render();
+}
+
+// ---------- rendering ----------
+function render() {
+  const main = document.querySelector('main');
+  const keep = focused && focused.dataset.action;
+  main.innerHTML = SCREENS[state.route].render(state.params);
+  if (state.route !== render.last) main.firstElementChild.classList.add('enter');  // animate only real page changes
+  render.last = state.route;
+  startOrStopScan();
+  updateViewer();
+  renderHeader();
+  // Keep the same item focused across re-renders; otherwise start on the screen's primary action.
+  focused = (keep && focusables().find((e) => e.dataset.action === keep))
+    || main.querySelector('.btn.primary, .btn.on-night') || main.querySelector('.pcard') || main.querySelector('[data-focus]');
+  setFocus(focused, true);
+  renderHeader(); renderGuide();
+  drawHands();
+}
+
+// ---------- focus ----------
+const focusables = () => [...document.querySelectorAll('main [data-focus], header [data-focus], .overlay [data-focus]')]
+  .filter((e) => !document.querySelector('.overlay') || e.closest('.overlay'));
+
+function setFocus(el, quiet = false) {
+  if (el === focused && !quiet) return;
+  if (focused) focused.classList.remove('is-focused');
+  focused = el;
+  if (el) {
+    el.classList.add('is-focused');
+    // Product cards: the highlighted card's hint changes to "Pinch to open" (Figma: Product card, State=Focused).
+    document.querySelectorAll('.pcard .hint').forEach((h) => {
+      const on = el.contains(h);
+      h.querySelector('.icon').innerHTML = ICONS[on ? 'pinch' : 'point'];
+      h.querySelector('.hint-text').textContent = on ? 'Highlighted · Pinch to open' : 'Point: highlight · Pinch: open';
+    });
+  }
+  if (!quiet) renderHeader();
+}
+
+function moveFocus(dir) {
+  const items = focusables();
+  if (!focused) return setFocus(items[0]);
+  const a = focused.getBoundingClientRect();
+  const ax = a.left + a.width / 2, ay = a.top + a.height / 2;
+  let best = null, bestScore = Infinity;
+  for (const el of items) {
+    if (el === focused) continue;
+    const b = el.getBoundingClientRect();
+    const dx = b.left + b.width / 2 - ax, dy = b.top + b.height / 2 - ay;
+    const along = { right: dx, left: -dx, down: dy, up: -dy }[dir];
+    const across = dir === 'left' || dir === 'right' ? Math.abs(dy) : Math.abs(dx);
+    if (along <= 4) continue;
+    const score = along + across * 2.5;
+    if (score < bestScore) { bestScore = score; best = el; }
+  }
+  if (best) setFocus(best);
+}
+
+function focusAt(x, y) {
+  // Stay on the current target while the pointer is still near it: the index tip drifts as the fingers close into a pinch.
+  if (focused) {
+    const r = focused.getBoundingClientRect();
+    if (x > r.left - 24 && x < r.right + 24 && y > r.top - 24 && y < r.bottom + 24) return;
+  }
+  // Snap to the nearest target within reach of the pointer (larger effective targets, Fitts's law).
+  let best = null, bestD = 70;
+  for (const el of focusables()) {
+    const r = el.getBoundingClientRect();
+    const dx = Math.max(r.left - x, 0, x - r.right), dy = Math.max(r.top - y, 0, y - r.bottom);
+    const d = Math.hypot(dx, dy);
+    if (d < bestD) { bestD = d; best = el; }
+  }
+  if (best) setFocus(best);
+}
+
+// ---------- hub events ----------
+function connect() {
+  if (retired) return;
+  ws = new WebSocket(HUB_URL);
+  ws.onmessage = (e) => handle(JSON.parse(e.data));
+  ws.onopen = () => { document.body.dataset.hub = 'up'; scanning = false; startOrStopScan(); tellStyle(); };
+  ws.onclose = () => {
+    if (document.body.dataset.hub === 'up') toast('warning', 'warning', 'Hub disconnected', 'Start the system with START_NOVA.bat');
+    document.body.dataset.hub = 'down';
+    setTimeout(connect, 2000);
+  };
+}
+const send = (msg) => { if (!ws || ws.readyState !== 1) return false; ws.send(JSON.stringify(msg)); return true; };
+
+function handle(msg) {
+  switch (msg.type) {
+    case 'frame': return onFrame(msg);
+    case 'gesture': return onGesture(msg);
+    case 'scan': return onScan(msg);
+    case 'context': {
+      const first = !state.context;
+      state.context = msg;
+      // Products must not move under a pointing hand: a new order is shown the next time Home opens.
+      if (first && state.route === 'home') render();
+      return;
+    }
+    case 'hand':
+      state.hand = msg.state;
+      if (msg.state === 'none') { state.landmarks = null; state.pose = 'none'; cursorEl.className = ''; }
+      if (state.route === 'ready') render(); else { renderHeader(); renderGuide(); drawHands(); }
+      return;
+    case 'camera':
+      state.camera = msg.state;
+      if (msg.state === 'error') toast('warning', 'camera-off', 'Camera problem', msg.message || 'The camera could not start.');
+      render();
+      return readyWhenCameraOn();
+    case 'user':
+      if (msg.state === 'signed_in') {
+        state.user = { ...msg, name: plain(msg.name), device: plain(msg.device) };
+        if (state.route === 'welcome') { state.signinAt = performance.now(); go('signin'); }
+        else render();
+        readyWhenCameraOn();
+      } else if (msg.state === 'signed_out' && state.user) {
+        toast('neutral', 'bluetooth', 'Phone out of range', `${state.user.name}'s phone is no longer nearby.`);
+      }
+      return;
+    case 'bt_scan':
+      // Names come from other people's devices: never let them act as page code.
+      (msg.devices || []).forEach((d) => { d.name = plain(d.name); });
+      state.bt = { devices: msg.devices || [], registered: msg.registered ?? null };
+      if (state.route === 'welcome') render();
+      return;
+  }
+}
+
+function readyWhenCameraOn() {
+  // 01B -> 01C: the sign-in screen stays up at least 1.8 s, then moves on once the camera is on.
+  if (state.route !== 'signin' || state.camera !== 'on') return;
+  setTimeout(() => state.route === 'signin' && go('ready'), Math.max(0, 1800 - (performance.now() - state.signinAt)));
+}
+
+const cursorEl = document.createElement('div');
+cursorEl.id = 'cursor';
+let lastPose = 'none';
+
+// The camera sends about 28 positions per second; draw the cursor at the screen's own rate in between.
+let cursorAt = null, cursorTo = null, cursorTime = 0, cursorRaf = 0, cursorMsg = 0, cursorEase = 30;
+function moveCursor(x, y) {
+  // A slow camera (dim room) leaves longer gaps, so glide for longer.
+  const gap = performance.now() - cursorMsg;
+  cursorMsg += gap;
+  if (gap < 300) cursorEase += 0.2 * (Math.min(Math.max(gap * 0.45, 15), 60) - cursorEase);
+  cursorTo = [x, y];
+  if (!cursorAt) cursorAt = [x, y];
+  if (!cursorRaf) { cursorTime = performance.now(); cursorRaf = requestAnimationFrame(drawCursor); }
+}
+function drawCursor(now) {
+  cursorRaf = 0;
+  if (!cursorAt) return;
+  const k = 1 - Math.exp(-Math.max(now - cursorTime, 1) / cursorEase);
+  cursorTime = now;
+  cursorAt = cursorAt.map((v, i) => v + k * (cursorTo[i] - v));
+  cursorEl.style.transform = `translate(${cursorAt[0]}px, ${cursorAt[1]}px)`;
+  if (Math.hypot(cursorTo[0] - cursorAt[0], cursorTo[1] - cursorAt[1]) > 0.3) cursorRaf = requestAnimationFrame(drawCursor);
+}
+
+function onFrame(msg) {
+  state.pose = msg.pose; state.landmarks = msg.landmarks;
+  if (handIsBusy(msg)) { cursorEl.className = ''; cursorAt = null; return; }
+  if (msg.cursor) {
+    const r = document.getElementById('app').getBoundingClientRect();
+    const x = r.left + msg.cursor[0] * r.width, y = r.top + msg.cursor[1] * r.height;
+    moveCursor(x, y);
+    cursorEl.className = `on ${msg.pose}`;
+    if (msg.pose === 'point' && !msg.steady && !state.rotating) focusAt(x, y);
+  } else { cursorEl.className = ''; cursorAt = null; }
+  if (msg.pose !== lastPose) { lastPose = msg.pose; renderGuide(); }
+  SCREENS[state.route].frame && SCREENS[state.route].frame();
+  if (state.rotating) rotateByHand(msg);
+  drawHands();
+}
+
+function onGesture(msg) {
+  if (state.camera !== 'on' || state.route === 'signin') return;
+  if (handIsBusy() || (state.route === 'camera' && !['pinch', 'fist'].includes(msg.name))) return;
+  if (state.rotating && msg.name !== 'fist') return;  // the hand is turning the 3D model
+  switch (msg.name) {
+    case 'pinch':
+      if (focused) run(focused);
+      else toast('neutral', 'point', 'Nothing highlighted', 'Point at an item first, then pinch.');
+      break;
+    case 'fist': cancel(); break;
+    case 'swipe_left': case 'swipe_right': case 'swipe_up': case 'swipe_down':
+      moveFocus(msg.name.slice(6)); break;
+    case 'circle':
+      if (state.started) { state.history = []; go('home'); toast('action', 'palm', 'Circle recognized', 'Back to the home page.'); }
+      break;
+    case 'unrecognized':
+      toast('warning', 'warning', 'Gesture not recognized', 'I didn’t recognize that gesture. Try again: swipe with an open palm, point, pinch, or make a fist.');
+      break;
+  }
+}
+
+function cancel() {
+  // Closed fist: the screen's own cancel action if it has one, otherwise go back.
+  if (!state.started) return;  // choosing gender or signing in: nowhere to go back to
+  if (['welcome', 'signin'].includes(state.route)) return;
+  if (state.rotating) return setRotating(null);
+  if (document.querySelector('.overlay')) return closeGuide();
+  const own = document.querySelector('main [data-fist]');
+  own ? run(own) : back();
+}
+
+function drawHands() {
+  document.querySelectorAll('.hand-slot').forEach((slot) => {
+    const live = !!state.landmarks;
+    slot.querySelector('.hand-fallback').style.opacity = live ? 0 : 1;
+    drawHand(slot.querySelector('canvas'), state.landmarks, state.pose);
+  });
+}
+
+// ---------- toasts and guide ----------
+function toast(tone, ic, title, text, ms = 3600) {
+  const el = document.createElement('div');
+  el.className = `toast ${tone}`;
+  el.innerHTML = `<div class="head"><span class="tile">${icon(ic)}</span><span class="t-readout" style="color:var(--secondary)">${title}</span></div><p class="t-label">${text}</p>`;
+  const box = document.getElementById('toasts');
+  box.appendChild(el);
+  while (box.children.length > 3) box.firstChild.remove();
+  setTimeout(() => el.remove(), ms);
+}
+
+function openGuide() {
+  const ov = document.createElement('div');
+  ov.className = 'overlay';
+  const rows = [['palm', 'Open palm', 'Hold up an open hand. Swipe it left, right, up or down to move the focus. Draw a circle to go home.'],
+    ['point', 'Point / hover', 'Point with your index finger to highlight what is under it. Highlighting never selects.'],
+    ['pinch', 'Pinch', 'Touch your thumb and index finger to select or confirm the highlighted item.'],
+    ['fist', 'Closed fist', 'Hold a fist for a moment to go back or cancel.']];
+  ov.innerHTML = `<div class="card stack gap-16" style="width:640px;padding:32px">${readout('Gesture guide')}<h2 class="t-title">How to control NOVA</h2>
+    ${rows.map(([k, n, t]) => `<div class="gesture-line" style="align-items:flex-start"><span class="tile" style="flex:none">${icon(k)}</span><div><p class="t-label">${n}</p><p class="t-caption">${t}</p></div></div>`).join('')}
+    <p class="t-caption">Keyboard and mouse also work: arrow keys move focus, Enter selects, Esc goes back.</p>
+    <div class="grid-2" style="gap:12px">${btn('Feedback states · Pinch', 'pinch', { style: 'secondary', size: 'md', action: 'go:states' })}${btn('Close · Closed fist', 'fist', { size: 'md', action: 'close-guide', fist: true })}</div></div>`;
+  document.getElementById('app').appendChild(ov);
+  setFocus(focusables()[0]);
+}
+function closeGuide() {
+  document.querySelector('.overlay')?.remove();
+  setFocus(focusables()[0]);
+}
+
+// ---------- mouse and keyboard fallback ----------
+function bindFallback() {
+  const app = document.getElementById('app');
+  app.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-action]');
+    if (el && !el.closest('.viewer')) { if (el.closest('.overlay') && el.dataset.action !== 'close-guide') closeGuide(); setFocus(el); run(el); }
+  });
+  app.addEventListener('mouseover', (e) => { const el = e.target.closest('[data-focus]'); if (el) setFocus(el); });
+  window.addEventListener('keydown', (e) => {
+    const dir = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' }[e.key];
+    if (state.rotating && (dir || 'qQeErR'.includes(e.key))) { e.preventDefault(); turnByKey(e.key); }
+    else if (dir) { e.preventDefault(); moveFocus(dir); }
+    else if (e.key === 'Enter') { e.preventDefault(); run(focused); }
+    else if (e.key === 'Escape' || e.key === 'Backspace') cancel();
+    else if ((e.key === 's' || e.key === 'S') && state.route === 'welcome') {
+      // Demo fallback when no phone is available: sign in a guest without Bluetooth.
+      const guest = { type: 'user', state: 'signed_in', userId: 'GUEST', name: 'Guest', device: 'demo sign-in (no phone)', simulated: true };
+      send(guest); handle(guest);
+    }
+  });
+}
+
+function fit() {
+  const s = Math.min(innerWidth / 1440, innerHeight / 960);
+  document.getElementById('app').style.transform = `translate(${(innerWidth - 1440 * s) / 2}px, ${(innerHeight - 960 * s) / 2}px) scale(${s})`;
+}
+
+// START_NOVA.bat opens a new page each time. An older one left open would react to the same hand, so it stops.
+let retired = false;
+function onlyNewestPage() {
+  const pages = new BroadcastChannel('nova-pages');
+  pages.onmessage = () => {
+    if (retired) return;
+    retired = true;
+    if (ws) { ws.onclose = ws.onmessage = null; ws.close(); }
+    document.body.innerHTML = '<div style="position:fixed;inset:0;display:grid;place-items:center;font:600 24px/32px sans-serif">NOVA is open in a newer tab. You can close this one.</div>';
+  };
+  pages.postMessage('new page');
+}
+
+async function start() {
+  await Promise.all(ICON_NAMES.map(async (n) => { ICONS[n] = await (await fetch(`assets/icon-${n}.svg`)).text(); }));
+  document.body.appendChild(cursorEl);
+  fit(); addEventListener('resize', fit);
+  bindFallback();
+  onlyNewestPage();
+  applyTheme();
+  if (state.theme) state.route = 'welcome';  // the page was only refreshed
+  render();
+  connect();
+}
+start();
