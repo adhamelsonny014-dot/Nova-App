@@ -7,7 +7,7 @@ const ICONS = {};
 const icon = (name, style = '') => `<span class="icon"${style ? ` style="${style}"` : ''}>${ICONS[name] || ''}</span>`;
 
 const state = {
-  route: 'style', params: {}, history: [], started: false,  // started: gender chosen and signed in
+  route: 'style', params: {}, history: [], started: false, heat: [], dwell: {}, gazeTime: 0,  // started: gender chosen and signed in
   user: null, camera: 'off', hand: 'none', pose: 'none', cursor: null, landmarks: null,
   bt: { devices: [], registered: null },
   cart: {}, selected: null, justAdded: false,
@@ -440,6 +440,7 @@ const ACTIONS = {
   },
   product: (id) => go('product', { id }),
   camera: (id) => go('camera', { id }),
+  tryon: (id) => go('tryon', { id }),
   confirm: (id) => go('confirm', { id }),
   select: (id) => { state.selected = id; go('selected', { id }); },
   selected: (id) => { state.selected = id; go('selected', { id }); },
@@ -455,6 +456,10 @@ const ACTIONS = {
     state.cart[id] = q; render();
     toast('live', 'check', 'Quantity updated', `${product(id).name} · Qty ${q} · Total ${egp(cartTotal())}`);
   },
+  forget: (id) => { exp.forgot = true; ACTIONS.forgetOne(id); },
+  forgetOne: (id) => { tellActivity('forget', [id]); toast('neutral', 'check', 'Removed from your history', `NOVA no longer uses the ${product(id).name}.`); },
+  'forget-all': () => { exp.forgot = true; ACTIONS.forgetAll(); },
+  forgetAll: () => { tellActivity('forget_all', []); state.history = []; go('myHistory'); toast('neutral', 'check', 'History cleared', 'NOVA starts fresh for you.'); },
   remove: (id) => { delete state.cart[id]; render(); toast('neutral', 'check', 'Item removed', 'Cart count and total recalculated.'); },
   'place-order': () => { tellActivity('bought', Object.keys(state.cart)); state.lastOrder = { count: cartCount(), total: cartTotal() }; state.cart = {}; state.history = []; go('success'); },
   choose: (addr) => {
@@ -463,6 +468,7 @@ const ACTIONS = {
     send({ type: 'command', cmd: 'bt_choose', address: d.address, name: d.name, rssi: d.rssi });
     toast('action', 'bluetooth', 'Signing in', `Linking ${d.name} over Bluetooth…`);
   },
+  'gaze-start': () => calibrateGaze(),
   'face-enroll': () => { send({ type: 'command', cmd: 'face_enroll' }); toast('action', 'camera', 'Saving your face', 'Look at the camera for a moment…'); },
   rescan: () => { send({ type: 'command', cmd: 'bt_scan' }); toast('neutral', 'bluetooth', 'Scanning', 'Looking for nearby Bluetooth devices…'); },
   'home-reset': () => { state.history = []; go('home'); },
@@ -516,6 +522,8 @@ function render() {
   startOrStopScan();
   syncFace();
   syncPhone();
+  syncHeat();
+  syncTryon();
   updateViewer();
   renderHeader();
   // Keep the same item focused across re-renders; otherwise start on the screen's primary action.
@@ -599,13 +607,20 @@ const send = (msg) => { if (!ws || ws.readyState !== 1) return false; ws.send(JS
 function handle(msg) {
   switch (msg.type) {
     case 'frame': return onFrame(msg);
-    case 'gesture': return onGesture(msg);
+    case 'gesture': expGesture(msg); return onGesture(msg);
+    case 'exp_saved': return expSaved(msg);
     case 'scan': return onScan(msg);
+    case 'object_gesture': return onObjectMove(msg);
+    case 'gaze': return onGaze(msg);
+    case 'tryon': return onTryon(msg);
+    case 'face_camera':
+      return msg.state === 'error' ? toast('warning', 'camera-off', 'Phone camera not found', msg.message, 8000) : toast('live', 'camera', 'Phone camera connected', 'Face ID, expressions and eye tracking use it now.');
+    case 'gaze_calibrated': return onGazeCalibrated(msg);
     case 'context': {
       const first = !state.context;
       state.context = msg;
       // Products must not move under a pointing hand: a new order is shown the next time Home opens.
-      if (first && state.route === 'home') render();
+      if ((first && state.route === 'home') || state.route === 'myHistory') render();
       return;
     }
     case 'hand':
@@ -693,6 +708,7 @@ function onGesture(msg) {
   if (state.camera !== 'on' || state.route === 'signin') return;
   if (handIsBusy() || (state.route === 'camera' && !['pinch', 'fist'].includes(msg.name))) return;
   if (state.rotating && msg.name !== 'fist') return;  // the hand is turning the 3D model
+  if (state.route === 'tryon' && msg.name !== 'pinch') return;  // the hand is wearing the product: a fist or swipe is not meant
   switch (msg.name) {
     case 'pinch':
       if (focused) run(focused);
@@ -712,6 +728,7 @@ function onGesture(msg) {
 
 function cancel() {
   // Closed fist: the screen's own cancel action if it has one, otherwise go back.
+  if (state.route === 'gazeCal') return back();  // also stops a calibration in progress
   if (!state.started) return;  // choosing gender or signing in: nowhere to go back to
   if (['how', 'welcome', 'face', 'signin'].includes(state.route)) return;
   if (state.rotating) return setRotating(null);
@@ -767,11 +784,13 @@ function bindFallback() {
   });
   app.addEventListener('mouseover', (e) => { const el = e.target.closest('[data-focus]'); if (el) setFocus(el); });
   window.addEventListener('keydown', (e) => {
+    if (expKey(e)) return e.preventDefault();  // the facilitator's keys in experiment mode
     const dir = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' }[e.key];
     if (state.rotating && (dir || 'qQeErR'.includes(e.key))) { e.preventDefault(); turnByKey(e.key); }
     else if (dir) { e.preventDefault(); moveFocus(dir); }
     else if (e.key === 'Enter') { e.preventDefault(); run(focused); }
     else if (e.key === 'Escape' || e.key === 'Backspace') cancel();
+    else if ((e.key === 'g' || e.key === 'G') && state.gazeOn) toggleGazeDot();  // show where NOVA thinks you look
     else if ((e.key === 's' || e.key === 'S') && ['how', 'welcome', 'face'].includes(state.route)) {
       // Demo fallback when no phone is available: sign in a guest without Bluetooth.
       const guest = { type: 'user', state: 'signed_in', userId: 'GUEST', name: 'Guest', device: 'demo sign-in (no phone)', simulated: true };

@@ -26,7 +26,7 @@ WEB_DIR = INTERFACE
 # The latest message of these types is replayed to clients that connect later,
 # so a refreshed browser immediately knows who is signed in and whether the camera is on.
 STICKY = {"user", "camera", "hand", "bt_scan", "context"}
-QUIET = {"frame", "scan"}  # high-rate messages that are not logged
+QUIET = {"frame", "scan", "gaze", "tryon"}  # high-rate messages that are not logged
 
 
 class TcpClient:

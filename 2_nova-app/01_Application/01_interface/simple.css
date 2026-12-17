@@ -44,3 +44,27 @@ header { padding-top: 18px; }
 .mood { display: flex; align-items: center; gap: 10px; font: 600 17px/24px var(--text); color: var(--secondary); } .mood.happy { color: var(--live); }
 .one:has(.mood.happy) [data-action^="add:"] { outline: 4px solid var(--live); outline-offset: 4px; }
 .pair { display: flex; align-items: center; gap: 8px; height: 68px; padding: 0 16px 0 8px; border-radius: var(--r-lg); background: var(--raised); border: 1px solid var(--border); } .pair canvas { width: 60px; height: 56px; } .pair b { font: 600 16px/20px var(--text); }
+
+.line .tags { font: 500 16px/22px var(--text); color: var(--secondary); }
+
+/* gaze (Lab 7) */
+body.calibrating #app { visibility: hidden; }
+.gaze-target { position: fixed; z-index: 1000; width: 30px; height: 30px; margin: -15px; border-radius: 50%; background: var(--action); box-shadow: 0 0 0 12px color-mix(in srgb, var(--action) 25%, transparent); pointer-events: none; transition: left .35s, top .35s; }
+.gaze-target.shrink { animation: gaze-shrink 1.7s ease-in forwards; }
+@keyframes gaze-shrink { from { transform: scale(1.5); } to { transform: scale(0.5); } }
+.gaze-dot { position: fixed; z-index: 999; width: 44px; height: 44px; margin: -22px; border-radius: 50%; border: 3px solid var(--warning, #f5a524); pointer-events: none; transition: left .1s linear, top .1s linear; }
+.item.gazed { outline: 3px solid color-mix(in srgb, var(--action) 45%, transparent); outline-offset: 6px; }
+.heat-canvas { position: fixed; inset: 0; z-index: 50; pointer-events: none; }
+.heat-title { display: flex; align-items: center; justify-content: space-between; gap: 24px; } .heat-title .sheet-lead { text-align: left; }
+.nav-item.is-focused { background: var(--action-subtle); color: var(--action); transform: scale(1.05); }
+
+/* AR try-on */
+.tryon-view .tryon-model { position: absolute; pointer-events: none; display: none; }  /* beats canvas.p3d { display: block } */
+.tryon-view.posed .tryon-model { display: block; }
+
+/* experiment mode (facilitator) */
+.exp-panel { position: fixed; z-index: 2000; left: 50%; top: 6px; transform: translateX(-50%); display: flex; gap: 14px; align-items: center; max-width: calc(100vw - 24px);
+  padding: 8px 16px; border-radius: 999px; background: rgba(10, 8, 24, .88); color: #fff; font: 500 15px/20px var(--text); pointer-events: none; white-space: nowrap; }
+.exp-panel b { color: #fff; } .exp-id { font: 700 14px/20px var(--mono); color: var(--flare, #ffb238); }
+.exp-time { font: 700 15px/20px var(--mono); margin-left: 6px; } .exp-keys { font-size: 12px; opacity: .75; }
+.exp-ok { color: #4bde9f; } .exp-bad { color: #ff6f6f; font-weight: 700; }

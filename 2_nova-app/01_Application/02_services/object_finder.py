@@ -5,6 +5,10 @@ hand tracking keeps its speed. It sends `scan` messages with the boxes it found,
 and a small live picture. The picture goes only to the page on this computer and is never saved.
 
 Products you taught it (see product_learner.py) come first; YOLO's own classes cover the others.
+
+$1 for objects: ObjectMoves follows the centre of the held product's box and classifies its path with the same
+DollarPy recognizer as the palm (gestures.StrokeDetector): drawing a circle with the product opens its page, and
+lines left / right / up / down are recognized too. They are sent as `object_gesture` messages.
 The model is YOLOv8s trained on Open Images V7, converted to ONNX, so only OpenCV is needed to run it.
 """
 import base64
@@ -16,6 +20,7 @@ import cv2
 import numpy as np
 
 import product_learner as learner
+from gestures import StrokeDetector
 
 # Open Images class number -> (name shown, store category)
 CLASS_IDS = {339: ("Phone", "phone"), 526: ("Phone", "phone"), 304: ("Laptop", "laptop"), 129: ("Mouse", "mouse"),
@@ -72,6 +77,28 @@ def find(net, tracker, taught, frame):
     return found
 
 
+class ObjectMoves:
+    """$1 (DollarPy) for objects: the path of the held product's box centre, classified like the palm's."""
+
+    LOST = 0.3  # YOLO misses a fast-moving product now and then; only a longer gap ends the movement
+
+    def __init__(self):
+        self.strokes = StrokeDetector()
+        # Pictures come 10 times a second, not 30, and a held product moves slower than an empty hand.
+        self.strokes.START_SPEED, self.strokes.STOP_SPEED, self.strokes.STOP_TIME = 0.6, 0.2, 0.25
+        self.lost = None
+
+    def update(self, box, t):
+        """box: [x0, y0, x1, y1] of the product (0..1, mirrored like the screen) or None. Returns a gesture or None."""
+        if box:
+            self.lost = None
+            move = self.strokes.update(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), "palm", t)
+        else:
+            self.lost = self.lost or t
+            move = self.strokes.update(None, "palm", t) if t - self.lost > self.LOST else None
+        return move if move and move["name"] != "unrecognized" else None
+
+
 class ObjectFinder:
     def __init__(self, send):
         self.send = send
@@ -109,7 +136,7 @@ class ObjectFinder:
                 self.active.clear()
 
     def _scan(self):
-        recent = deque(maxlen=WINDOW)
+        recent, moves, held = deque(maxlen=WINDOW), ObjectMoves(), None
         tracker = learner.Tracker(self._model) if self._model else None
         while self.active.is_set():
             with self._lock:
@@ -126,6 +153,11 @@ class ObjectFinder:
                 cat = None
             if boxes and boxes[0]["cat"] in self._taught:
                 cat = boxes[0]["cat"]  # the tracker is steady by itself
+            held = cat or held
+            move = moves.update(boxes[0]["box"] if boxes else None, time.monotonic())
+            if move and held:
+                print(f"[finder] {held}: {move['name']} ({move['score']})")
+                self.send({"type": "object_gesture", "name": move["name"], "cat": held, "score": move["score"]})
             h, w = frame.shape[:2]
             small = cv2.resize(frame, (IMAGE_WIDTH, round(h * IMAGE_WIDTH / w)))
             ok, jpg = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 60])
@@ -137,3 +169,31 @@ class ObjectFinder:
             time.sleep(max(0, 1 / MAX_FPS - (time.monotonic() - began)))
         with self._lock:
             self._frame = None
+
+
+def _self_test():
+    """A product carried round in a circle, then left to right, as YOLO boxes 10 times a second."""
+    import math
+    moves, got, t = ObjectMoves(), [], 0.0
+    def carry(points):
+        nonlocal t
+        for x, y in points:
+            t += 0.1
+            got.append(moves.update([x - 0.1, y - 0.1, x + 0.1, y + 0.1], t))
+        for _ in range(4):  # held still, then put down
+            t += 0.1
+            got.append(moves.update([x - 0.1, y - 0.1, x + 0.1, y + 0.1], t))
+        for _ in range(5):
+            t += 0.1
+            got.append(moves.update(None, t))
+        t += 1  # the cooldown
+    carry([(0.5 + 0.18 * math.cos(a * math.pi / 7), 0.5 + 0.18 * math.sin(a * math.pi / 7)) for a in range(16)])
+    carry([(0.2 + 0.06 * i, 0.5) for i in range(11)])
+    carry([(0.5, 0.5)] * 10)  # held still: no movement
+    names = [g["name"] for g in got if g]
+    assert names == ["circle", "swipe_right"], names
+    print("object self-test passed")
+
+
+if __name__ == "__main__":
+    _self_test()

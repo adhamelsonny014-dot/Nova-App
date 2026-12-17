@@ -1,0 +1,63 @@
+/* The simple store (simple.js): big targets, few words. */
+header { padding-top: 18px; }
+.logo { align-items: center; } .logo b { font-size: 26px; }
+.status-pill { padding-right: 20px; } .nav-item { height: 48px; padding: 0 18px; font-size: 16px; }
+.guide { justify-content: space-around; }
+.guide-key p { font: 500 17px/22px var(--text); }
+.btn.lg { height: 64px; font-size: 19px; }
+
+.shop { display: grid; grid-template-columns: repeat(4, 1fr); grid-auto-rows: 305px; gap: 20px; }
+.item { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; padding: 10px 16px 18px; border-radius: var(--r-xl); background: var(--raised); border: 1px solid var(--border); box-shadow: var(--lift); text-align: center; }
+.item canvas { width: 100%; flex: 1; min-height: 0; }
+.item b { font: 700 24px/30px var(--display); } .item span { font: 600 17px/24px var(--text); color: var(--action); }
+.item.is-focused { background: var(--action-subtle); transform: scale(1.02); }
+
+.one { display: grid; grid-template-columns: 720px 1fr; gap: 56px; }
+.one .viewer { height: 700px; }
+.one .viewer .floor { bottom: 120px; }
+.one .t-display, .sheet .t-display { font-size: 56px; line-height: 62px; }
+.sheet-lead { font: 400 20px/30px var(--text); color: var(--secondary); }
+.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.three div { padding: 16px; border-radius: var(--r-md); background: var(--raised); border: 1px solid var(--border); }
+.three span { display: block; font: 500 14px/20px var(--text); color: var(--secondary); } .three b { font: 600 18px/24px var(--text); }
+
+.sheet-wrap { display: grid; place-items: center; }
+.sheet { display: flex; flex-direction: column; align-items: center; gap: 18px; padding: 40px; border-radius: var(--r-xl); background: var(--raised); border: 1px solid var(--border); box-shadow: var(--lift); text-align: center; }
+.sheet-icon { width: 96px; height: 96px; border-radius: 50%; display: grid; place-items: center; background: var(--action-subtle); color: var(--action); } .sheet-icon .icon { width: 48px; height: 48px; }
+.sheet-icon.ok { background: var(--live-subtle); color: var(--live); }
+.hello-hand { position: relative; width: 190px; height: 210px; border-radius: var(--r-lg); background: var(--hero); overflow: hidden; }
+.pick { display: flex; align-items: center; gap: 16px; width: 100%; height: 64px; padding: 0 22px; border-radius: 999px; background: var(--sunken); font: 600 18px/24px var(--text); } .pick span:nth-child(2) { flex: 1; width: auto; height: auto; }
+
+.cart-page { grid-template-columns: 1fr 420px; gap: 32px; }
+.line { display: flex; align-items: center; gap: 18px; height: 78px; padding: 0 24px 0 12px; border-radius: var(--r-lg); background: var(--raised); border: 1px solid var(--border); }
+.line canvas { width: 84px; height: 72px; } .line > b { flex: 1; font: 600 20px/26px var(--text); } .line strong { width: 32px; text-align: center; font-size: 20px; } .line em { width: 150px; text-align: right; font: 700 20px/26px var(--display); color: var(--action); }
+.step-btn { width: 52px; height: 52px; border-radius: 50%; background: var(--sunken); text-align: center; font: 600 26px/52px var(--text); }
+
+.look { padding-bottom: 34px; }
+.scan { width: 800px; height: 600px; }
+.scan-guide { position: absolute; top: 5%; height: 90%; left: 16.25%; width: 67.5%; border: 3px dashed rgba(255, 255, 255, .55); border-radius: 28px; pointer-events: none; }
+.scan-hand { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 10px 18px; border-radius: 999px; background: rgba(10, 8, 24, .8); color: #fff; font: 600 15px/20px var(--text); white-space: nowrap; }
+.scan.hand-on .scan-hand { background: var(--live); color: var(--raised); }
+.item { position: relative; }
+.item i { position: absolute; top: 14px; left: 14px; right: 14px; padding: 6px 12px; border-radius: 999px; background: var(--action); color: var(--on-action); font: 600 13px/18px var(--text); }
+.pairs { display: grid; grid-template-columns: auto 1fr 1fr; gap: 12px; align-items: center; } .pairs p { font: 500 15px/20px var(--text); color: var(--secondary); }
+.mood { display: flex; align-items: center; gap: 10px; font: 600 17px/24px var(--text); color: var(--secondary); } .mood.happy { color: var(--live); }
+.one:has(.mood.happy) [data-action^="add:"] { outline: 4px solid var(--live); outline-offset: 4px; }
+.pair { display: flex; align-items: center; gap: 8px; height: 68px; padding: 0 16px 0 8px; border-radius: var(--r-lg); background: var(--raised); border: 1px solid var(--border); } .pair canvas { width: 60px; height: 56px; } .pair b { font: 600 16px/20px var(--text); }
+
+.line .tags { font: 500 16px/22px var(--text); color: var(--secondary); }
+
+/* gaze (Lab 7) */
+body.calibrating #app { visibility: hidden; }
+.gaze-target { position: fixed; z-index: 1000; width: 30px; height: 30px; margin: -15px; border-radius: 50%; background: var(--action); box-shadow: 0 0 0 12px color-mix(in srgb, var(--action) 25%, transparent); pointer-events: none; transition: left .35s, top .35s; }
+.gaze-target.shrink { animation: gaze-shrink 1.7s ease-in forwards; }
+@keyframes gaze-shrink { from { transform: scale(1.5); } to { transform: scale(0.5); } }
+.gaze-dot { position: fixed; z-index: 999; width: 44px; height: 44px; margin: -22px; border-radius: 50%; border: 3px solid var(--warning, #f5a524); pointer-events: none; transition: left .1s linear, top .1s linear; }
+.item.gazed { outline: 3px solid color-mix(in srgb, var(--action) 45%, transparent); outline-offset: 6px; }
+.heat-canvas { position: fixed; inset: 0; z-index: 50; pointer-events: none; }
+.heat-title { display: flex; align-items: center; justify-content: space-between; gap: 24px; } .heat-title .sheet-lead { text-align: left; }
+.nav-item.is-focused { background: var(--action-subtle); color: var(--action); transform: scale(1.05); }
+
+/* AR try-on */
+.tryon-view .tryon-model { position: absolute; pointer-events: none; display: none; }  /* beats canvas.p3d { display: block } */
+.tryon-view.posed .tryon-model { display: block; }

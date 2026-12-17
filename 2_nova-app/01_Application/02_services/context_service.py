@@ -5,8 +5,13 @@
   when       morning, afternoon, evening or night
   style      girl / boy / neutral, chosen at the start
 
-It listens on the hub and answers with a `context` message: a greeting, the products in the best order and a
-reason for each of the first ones. History is kept on this computer in 04_data/context.json (not for guests).
+It listens on the hub and answers with a `context` message: a greeting, the products in the best order, a
+reason for each of the first ones and the user's history. History is kept on this computer in 04_data/context.json
+(not for guests). The user manages it on the "My history" page (CRUD):
+  create   activity viewed / bought / liked / disliked / looked adds a product
+  read     every context message carries `history`
+  update   liked <-> disliked moves a product; opening it again moves it to the newest place
+  delete   activity forget removes products from every list; forget_all empties the history
 
 Usage: python context_service.py          run the service
        python context_service.py --test   self-test
@@ -20,6 +25,7 @@ from bus import BusClient
 from paths import DATA
 
 HISTORY = DATA / "context.json"
+LISTS = ("viewed", "bought", "liked", "disliked", "looked")
 PRODUCTS = ["phone", "laptop", "mouse", "watch", "tv", "headphones", "charger", "cable"]
 NAMES = {"phone": "phone", "laptop": "laptop", "mouse": "mouse", "watch": "watch", "tv": "TV",
          "headphones": "headphones", "charger": "charger", "cable": "cable"}
@@ -71,6 +77,8 @@ def decide(user=None, history=None, seen=None, hour=12, style=None):
             add(p, 7 - i, "You opened this before")
     for p in history.get("liked", []):  # the face watcher saw a smile on this product's page
         add(p, 8, "You smiled at this")
+    for p in history.get("looked", []):  # the gaze tracker saw the user look at it on Home for 2 seconds
+        add(p, 5, "You looked at this")
     for p in history.get("disliked", []):
         score[p] -= 8
     greeting, products, why = TIMES[part_of_day(hour)]
@@ -105,8 +113,9 @@ class ContextService:
     def history(self):
         known = self.user and self.user.get("userId") != "GUEST"
         book = self.saved.setdefault(self.user["userId"], {}) if known else self.guest
-        for key, empty in (("visits", 0), ("viewed", []), ("bought", []), ("liked", []), ("disliked", [])):
-            book.setdefault(key, empty)
+        book.setdefault("visits", 0)
+        for key in LISTS:
+            book.setdefault(key, [])
         return book
 
     def save(self):
@@ -134,7 +143,7 @@ class ContextService:
         what, products = msg.get("what"), [p for p in msg.get("products", []) if p in PAIRS]
         if what == "style":
             self.style = msg.get("style")
-        elif what in ("viewed", "bought", "liked", "disliked"):
+        elif what in LISTS:
             book = self.history()
             opposite = {"liked": "disliked", "disliked": "liked"}.get(what)
             for p in products:
@@ -142,13 +151,20 @@ class ContextService:
                 if opposite:
                     book[opposite] = [x for x in book[opposite] if x != p]
             self.save()
+        elif what in ("forget", "forget_all"):
+            book = self.history()
+            for key in LISTS:
+                book[key] = [] if what == "forget_all" else [x for x in book[key] if x not in products]
+            self.save()
 
     def publish(self):
         """Send the content if the situation changed it."""
         with self._lock:
             if self.seen and time.monotonic() - self.seen_at > SEEN_FOR:
                 self.seen = None
-            content = decide(self.user, self.history(), self.seen, time.localtime().tm_hour, self.style)
+            book = self.history()
+            content = decide(self.user, book, self.seen, time.localtime().tm_hour, self.style)
+            content["history"] = {key: book[key] for key in LISTS}
             if content != self._last and self.bus.send(content) is not False:
                 self._last = content
 
@@ -177,6 +193,14 @@ def _self_test():
     svc.on_message({"type": "activity", "what": "liked", "products": ["tv"]})
     svc.on_message({"type": "activity", "what": "disliked", "products": ["tv"]})
     assert svc.history()["disliked"] == ["tv"] and svc.history()["liked"] == []
+    sent = []
+    svc.bus = type("Bus", (), {"send": lambda self, m: sent.append(m)})()
+    for what, products in (("viewed", ["tv", "watch"]), ("bought", ["tv"]), ("forget", ["tv", "nonsense"])):
+        svc.on_message({"type": "activity", "what": what, "products": products})
+    assert all("tv" not in svc.history()[k] for k in LISTS) and svc.history()["viewed"] == ["watch"]
+    assert sent[-1]["history"]["viewed"] == ["watch"] and sent[-1]["history"]["bought"] == []
+    svc.on_message({"type": "activity", "what": "forget_all"})
+    assert all(svc.history()[k] == [] for k in LISTS) and sent[-1]["history"]["viewed"] == []
     for seen in (None, *PRODUCTS):
         assert sorted(decide(seen=seen)["order"]) == sorted(PRODUCTS)
     print("context self-test passed")

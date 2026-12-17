@@ -3,6 +3,7 @@ rem Starts NOVA: the hub, the gesture service and the Bluetooth service, then op
 rem at http://localhost:8000. Close this window (or press Ctrl+C) to stop everything.
 rem Options:  START_NOVA.bat --preview   (camera window with the skeleton)
 rem           START_NOVA.bat --camera 1  (use another camera)
+rem           START_NOVA.bat --face-camera 192.168.1.5:8080  (the phone's IP Webcam for the face; see START_NOVA_PHONE.bat)
 cd /d "%~dp0"
 set "PY=%~dp001_Application\05_python-env\python.exe"
 if not exist "%PY%" (

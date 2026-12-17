@@ -15,6 +15,11 @@ hand skeleton from the first screen, you point at your phone to sign in over Blu
 | 3D products and girls / boys / neutral styles | `01_Application/01_interface/nova3d.js` (models + WebGL), `features.js`, `themes.css` |
 | Capture user ID with face identification (Lab 6) | `01_Application/02_services/face_watcher.py` — face_recognition, in its own process so it does not slow the hand down, compares the face with the saved faces in `04_data/faces.json` and signs that user in; a phone-signed-in user saves their face on the "Session ready" screen |
 | Facial expression + adaptive interface (Lab 6) | `face_watcher.py` (MediaPipe Face Landmarker blendshapes: happy / unhappy / neutral) → the product page reacts (lights up "Add to cart" on a smile, offers other products on a frown) and `context_service.py` remembers it |
+| Record experiments with 10 users | Everything to run the test is in `02_Documentation/07_Experiments/`: `Experiment_Protocol.md` (setup, script, the 9 tasks, privacy), `Consent_Form.docx`, `Questionnaire.docx` (about you, ease after each task, SUS, 8 NOVA statements, open questions) and `Results_Sheet.xlsx` (calculates completion, time, errors, ease, SUS and charts). In the store, experiment mode (`01_interface/experiment.js`, keys X / N / F / K) times each task and sees by itself when it is done; `02_services/experiment_logger.py` saves each result to `04_data/experiments/results.csv` (participant codes only, kept out of git) |
+| Display AR object (virtual try-on) | `01_Application/02_services/tryon.py` — from MediaPipe's 21 hand points in real space it works out the hand's axes, puts the 3D **watch on the wrist** and the 3D **phone in the palm**, turned with the hand and facing the camera; `gesture_service.py` sends the live picture and those poses while "Try it on" is open (product page of the watch or phone), and `nova3d.js` draws the model over the picture |
+| Gaze tracking heatmap + adaptive interface (Lab 7) | `01_Application/02_services/gaze.py` (iris points + eye blendshapes from the Face Landmarker, ridge regression fitted by a 9-dot calibration) inside `face_watcher.py`; the page (`features.js`) rings the product you look at for 1 s, tells the context service about one you look at for 2 s (it moves up on Home: "You looked at this"), and draws a heatmap of Home ("My history" → "See where you looked") |
+| $1 recognition for objects | `01_Application/02_services/object_finder.py` (`ObjectMoves`) — DollarPy classifies the path of the product YOLO is following: drawing a circle with it on "Show me a product" opens its page; lines left / right / up / down are recognized too |
+| CRUD content based on context | `context_service.py` keeps each user's history (create: opened / bought / smiled at; read: the "My history" page; update: liked ↔ disliked; delete: Remove one product or Clear my history), and that history decides what Home shows first |
 | Load different content based on context | `01_Application/02_services/context_service.py` — who signed in (and what they viewed or bought), what the camera saw, the time of day and the chosen style decide the greeting, the order of the products and the reason shown on them |
 
 ## Folder layout
@@ -109,6 +114,35 @@ Close NOVA and double-click **`TEACH_PRODUCTS.bat`** to record two short videos 
 "nothing"). They are saved in `01_Application/04_data/product_dataset/`, and `product_learner.py` learns from them.
 On the Camera page the hand does nothing until it shows an open palm, so holding a product is safe.
 
+## Try it on (AR)
+
+On the watch's or the phone's product page, pinch **Try it on**. The camera picture fills the left side and the 3D
+product sits on your hand: show the back of your wrist for the watch, hold up your open hand for the phone, then
+move and turn it. Your hand is wearing the product here, so a fist or a swipe does nothing: point at **Add to
+cart**, **Try the …** or **Back** and pinch. The picture is only shown on this computer and never saved.
+
+## User experiment (10 participants)
+
+Read `02_Documentation/07_Experiments/Experiment_Protocol.md`. In short: restart NOVA before each participant, press
+**X** on the store page and type their code (P01 …), then for each of the 9 tasks read it aloud and press **N**. The
+task ends by itself when NOVA sees it done (or press **F** failed / **K** skip; 3 minutes is a timeout). Press **X** at
+the end. Results go to `01_Application/04_data/experiments/results.csv`; paste them into `Results_Sheet.xlsx`.
+
+## Phone as the face camera (optional)
+
+Face ID, expressions and eye tracking can read an Android phone's camera instead of the laptop's, so the laptop
+camera only follows the hands, and the phone, closer to the face, sees the eyes sharper.
+
+1. On the phone install **IP Webcam**, set the video resolution to 1280×720 or lower, and tap **Start server**.
+2. Phone and laptop on the same Wi-Fi. Put the phone on a stand **next to the screen at eye level**, facing you.
+   It must not move after the eye-tracking calibration.
+3. Double-click **`START_NOVA_PHONE.bat`** and type the address IP Webcam shows (for example `192.168.1.5:8080`).
+   (Same as `START_NOVA.bat --face-camera 192.168.1.5:8080`.) A number instead of an address uses another camera
+   on the laptop, for example a phone connected with DroidCam.
+
+If the phone cannot be reached, the store says so and keeps trying every few seconds. The phone's stream is read
+only while a face feature is on, and nothing from it is saved.
+
 ## Face ID and expressions
 
 1. Sign in once with your phone. On **Session ready**, point at **Save my face for next time** and pinch, then look at the
@@ -150,11 +184,18 @@ The hub forwards every message to all other connected parts.
 | `scan` | gesture, while the product camera is open | `boxes` [{label, cat, score, box}], `cat`, `image` (JPEG, base64) or `error` |
 | `bt_scan` | bluetooth | `devices` [{name, address, rssi, kind, userId}], `registered` |
 | `user` | bluetooth (or the interface's guest sign-in) | `state`: signed_in, `userId`, `name`, `device` |
-| `activity` | interface | `what`: viewed / bought (`products`), or style (`style`) |
-| `context` | context | `greeting`, `order` (product IDs), `reasons` {id: text}, `pairs` {id: [ids]} |
+| `activity` | interface | `what`: viewed / bought / liked / disliked / looked / forget (`products`), forget_all, or style (`style`) |
+| `exp_start`, `exp_task`, `exp_end` | interface, in experiment mode | `participant` (P01…), `session`, `id`; `exp_task` adds `task_no`, `task`, `result`, `seconds`, `errors` and the gesture counts |
+| `exp_saved` | experiment logger | `id`, `ok`, `error` |
+| `tryon` | gesture, while "Try it on" is open | `image` (JPEG, base64), `pose` {watch, phone: {x, y, size, R (3×3 rotation, row by row)}} or null without a hand |
+| `gaze` | gesture (face watcher), about 10 a second once calibrated, on Home and product pages | `x`, `y` (0..1 of the browser window) |
+| `face_camera` | gesture (face watcher), only with --face-camera | `state`: on / error, `message` |
+| `gaze_calibrated` | gesture (face watcher) | `ok`, `error` (average distance, share of the screen) |
+| `object_gesture` | gesture, while the product camera is open | `name` (circle, swipe_left/right/up/down), `cat`, `score` |
+| `context` | context | `greeting`, `order` (product IDs), `reasons` {id: text}, `pairs` {id: [ids]}, `history` {viewed, bought, liked, disliked} |
 | `face` | gesture (face watcher), when the expression changes | `mood`: happy / unhappy / neutral |
 | `face_id` | gesture (face watcher) | `state`: saved / failed, `name` or `message` |
-| `command` | interface | `cmd`: camera_start, camera_stop, scan_start, scan_stop, bt_scan, bt_choose (`address`, `name`), bt_auto (`on`), face_mode (`id`, `mood`), face_enroll |
+| `command` | interface | `cmd`: camera_start, camera_stop, scan_start, scan_stop, bt_scan, bt_choose (`address`, `name`), bt_auto (`on`), tryon_start, tryon_stop, face_mode (`id`, `mood`, `gaze`), gaze_start, gaze_point (`x`, `y` or null), gaze_fit, face_enroll |
 
 ### Adding a service (for example, context-aware content)
 
@@ -170,5 +211,9 @@ bus.send({"type": "context", "content": "..."})            # forwarded to the in
 ```
 01_Application\05_python-env\python.exe 01_Application\02_services\gestures.py     # self-test of the hand-shape and DollarPy logic
 01_Application\05_python-env\python.exe 01_Application\02_services\context_service.py --test     # self-test of the context rules
-01_Application\05_python-env\python.exe 01_Application\02_services\face_watcher.py     # self-test of the expression and face-matching logic
+01_Application\05_python-env\python.exe 01_Application\02_services\face_watcher.py
+01_Application\05_python-env\python.exe 01_Application\02_services\object_finder.py
+01_Application\05_python-env\python.exe 01_Application\02_services\gaze.py
+01_Application\05_python-env\python.exe 01_Application\02_services\tryon.py
+01_Application\05_python-env\python.exe 01_Application\02_services\experiment_logger.py --test     # self-test of the expression and face-matching logic
 ```

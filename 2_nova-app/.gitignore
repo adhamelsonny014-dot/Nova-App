@@ -4,3 +4,5 @@ __pycache__/
 01_Application/05_python-env/
 01_Application/04_data/context.json
 01_Application/04_data/faces.json
+01_Application/04_data/experiments/
+01_Application/04_data/camera_changed.tmp

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+01_Application/04_data/users.json
+01_Application/05_python-env/
+01_Application/04_data/context.json
+01_Application/04_data/faces.json

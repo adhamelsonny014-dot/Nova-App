@@ -2,7 +2,8 @@
 
 It runs inside the gesture service, which owns the webcam, in its own thread. Face ID is heavy and slows hand
 tracking down, so each part runs only while the page asks for it (`face_mode` command): Face ID on the "Sign in with
-your face" screen, expressions on product pages. Otherwise the watcher does nothing.
+your face" screen, expressions on product pages, gaze on Home and product pages once it is calibrated. Otherwise
+the watcher does nothing.
 
   Face ID     face_recognition, as in Lab 6: the face is compared with the saved faces of registered users.
               dlib's work runs in its own process (FaceIdProcess): Python lets only one thread of a process run at a
@@ -12,7 +13,15 @@ your face" screen, expressions on product pages. Otherwise the watcher does noth
   Expression  MediaPipe Face Landmarker blendshapes: happy (smile), unhappy (frown) or neutral, sent as a `face`
               message when it changes. It only adapts what is shown; it never selects or buys anything.
 
-`latest` holds the newest 478 face points (x, y from 0 to 1) and their time while expressions run, for the gaze tracker.
+  Gaze        gaze.py (Lab 7): the iris points and eye blendshapes of the same Face Landmarker, mapped to the screen
+              after a 9-dot calibration (`gaze_point` / `gaze_fit` commands), sent as `gaze` messages about 10
+              times a second.
+
+Camera: the laptop webcam by default (pictures handed over by the gesture service), or the phone's camera when NOVA
+is started with --face-camera (PhoneCamera: the Android app IP Webcam). Then the laptop camera only follows the hands,
+and the phone, on a stand near the screen at eye level, sees the face closer and sharper.
+
+`latest` holds the newest 478 face points (x, y from 0 to 1) and their time while the Face Landmarker runs.
 
 Self-test: python face_watcher.py --test
 """
@@ -29,6 +38,7 @@ import types
 import cv2
 import numpy as np
 
+from gaze import Gaze, features
 from paths import APP, FACE_MODEL, FACES_FILE
 
 if importlib.util.find_spec("pkg_resources") is None:
@@ -142,13 +152,75 @@ def _worker():
         out.flush()
 
 
+def camera_source(text):
+    """What --face-camera means: '1' is a camera on this computer, '192.168.1.5' or '192.168.1.5:8080' or a full URL
+    is IP Webcam on a phone (its stream is http://<phone>:8080/video)."""
+    text = text.strip()
+    if text.isdigit():
+        return int(text)
+    if "://" not in text:
+        text = f"http://{text}{'' if ':' in text else ':8080'}/video"
+    return text
+
+
+class PhoneCamera:
+    """Reads the phone's camera for the face watcher, only while the watcher wants pictures."""
+
+    WIDTH = 960      # bigger pictures only cost time; the eyes are big enough at this size
+    IDLE = 10        # seconds without a wish before the stream is closed (opening it again takes a second)
+    RETRY = 3
+
+    def __init__(self, source, watcher):
+        self.source, self.watcher = camera_source(source), watcher
+
+    def start(self):
+        threading.Thread(target=self._run, name="phone-camera", daemon=True).start()
+
+    def _run(self):
+        cap, unwanted_since, warned = None, None, False
+        while True:
+            if not self.watcher.wanted():
+                unwanted_since = unwanted_since or time.monotonic()
+                if cap is not None and time.monotonic() - unwanted_since > self.IDLE:
+                    cap = cap.release()
+                time.sleep(0.1)
+                continue
+            unwanted_since = None
+            if cap is None:
+                cap = cv2.VideoCapture(self.source) if isinstance(self.source, int) else cv2.VideoCapture(
+                    self.source, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 3000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000])
+                if not cap.isOpened():
+                    cap = cap.release()
+                    if not warned:
+                        print(f"[faces] cannot open the phone camera {self.source}")
+                        self.watcher.send({"type": "face_camera", "state": "error", "message":
+                                           "I can't reach the phone camera. In IP Webcam tap Start server, and keep the "
+                                           "phone on the same Wi-Fi as this laptop."})
+                    warned = True
+                    time.sleep(self.RETRY)
+                    continue
+                print(f"[faces] reading the phone camera {self.source}")
+                if warned:
+                    self.watcher.send({"type": "face_camera", "state": "on"})
+                warned = False
+            ok, frame = cap.read()  # reading as fast as it comes keeps only fresh pictures in the stream's buffer
+            if not ok:
+                cap = cap.release()
+                continue
+            h, w = frame.shape[:2]
+            if w > self.WIDTH:
+                frame = cv2.resize(frame, (self.WIDTH, round(h * self.WIDTH / w)))
+            self.watcher.offer(cv2.flip(frame, 1))  # mirrored, like the laptop camera
+
+
 class FaceWatcher:
     def __init__(self, send):
         self.send = send
-        self.latest = None   # (time, [[x, y] * 478]) for the gaze tracker
+        self.latest = None   # (time, [[x, y] * 478])
         self.user = None     # the signed-in user, from the hub
         self.enroll = False
-        self.want_id = self.want_mood = False  # set by the page with the face_mode command
+        self.want_id = self.want_mood = self.want_gaze = False  # set by the page with the face_mode command
+        self.gaze = Gaze()
         self.moods = MoodTracker()
         self._frame = None
         self._lock = threading.Lock()
@@ -157,9 +229,12 @@ class FaceWatcher:
     def start(self):
         threading.Thread(target=self._run, name="faces", daemon=True).start()
 
+    def wanted(self):
+        return self.want_id or self.want_mood or self.want_gaze or self.enroll
+
     def offer(self, frame):
         """Called with every camera picture; only the newest one is kept, and only while something is wanted."""
-        if not (self.want_id or self.want_mood or self.enroll):
+        if not self.wanted():
             return
         with self._lock:
             self._frame = frame
@@ -171,9 +246,18 @@ class FaceWatcher:
         elif msg.get("type") == "command" and msg.get("cmd") == "face_mode":
             if msg.get("mood") and not self.want_mood:
                 self.moods = MoodTracker()  # each product page starts neutral
-            self.want_id, self.want_mood = bool(msg.get("id")), bool(msg.get("mood"))
+            self.want_id, self.want_mood, self.want_gaze = bool(msg.get("id")), bool(msg.get("mood")), bool(msg.get("gaze"))
             if self.want_id and not load_faces():
                 self.send({"type": "face_id", "state": "failed", "message": "No saved face yet. Sign in with your phone, then save your face."})
+        elif msg.get("type") == "command" and msg.get("cmd") == "gaze_start":
+            self.gaze.start()
+        elif msg.get("type") == "command" and msg.get("cmd") == "gaze_point":  # the dot the user looks at, or None
+            self.gaze.target = (msg["x"], msg["y"]) if msg.get("x") is not None else None
+        elif msg.get("type") == "command" and msg.get("cmd") == "gaze_fit":
+            self.gaze.target = None
+            error = self.gaze.fit()
+            print(f"[faces] gaze calibration: {'error %.3f' % error if error is not None else 'not enough samples'}")
+            self.send({"type": "gaze_calibrated", "ok": error is not None, "error": round(error, 3) if error is not None else None})
         elif msg.get("type") == "command" and msg.get("cmd") == "face_enroll":
             if not self.user or self.user.get("userId") == "GUEST":
                 self.send({"type": "face_id", "state": "failed", "message": "Sign in with your phone first."})
@@ -205,16 +289,22 @@ class FaceWatcher:
                     continue
                 now = time.monotonic()
                 rgb = None
-                if self.want_mood and now >= next_mood:
+                if (self.want_mood or self.want_gaze) and now >= next_mood:
                     next_mood = now + MOOD_EVERY
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     found = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
                     if found.face_landmarks:
                         self.latest = (now, [[p.x, p.y] for p in found.face_landmarks[0]])
                         blend = {c.category_name: c.score for c in found.face_blendshapes[0]}
-                        changed = self.moods.update(expression(blend), now)
+                        changed = self.want_mood and self.moods.update(expression(blend), now)
                         if changed and self.user:
                             self.send({"type": "face", "mood": changed})
+                        if self.want_gaze:
+                            feats = features(self.latest[1], blend)
+                            if self.gaze.target is not None:
+                                self.gaze.add(feats)
+                            elif (point := self.gaze.predict(feats)):
+                                self.send({"type": "gaze", "x": point[0], "y": point[1]})
                 if need_id and now >= next_id:
                     small = cv2.resize(rgb if rgb is not None else cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), None, fx=ID_SCALE, fy=ID_SCALE)
                     try:
@@ -257,6 +347,8 @@ def _self_test():
     me, other = np.zeros(128), np.full(128, 0.1)  # distance 1.13
     faces = [{"userId": "U001", "name": "Adham", "encodings": [list(me)]}]
     assert identify(me + 0.01, faces)[0]["userId"] == "U001" and identify(other, faces)[0] is None
+    assert camera_source("1") == 1 and camera_source("192.168.1.5") == "http://192.168.1.5:8080/video"
+    assert camera_source(" 10.0.0.7:4747 ") == "http://10.0.0.7:4747/video" and camera_source("http://x/y") == "http://x/y"
     worker = FaceIdProcess()  # the real face ID process, through its pipe
     try:
         assert worker.encodings(np.zeros((240, 320, 3), np.uint8)) == []

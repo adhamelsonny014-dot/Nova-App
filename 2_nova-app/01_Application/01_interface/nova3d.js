@@ -270,6 +270,9 @@ const Nova3D = (() => {
     const b = norm(sub(b0, a.map((k) => k * d)));
     p.R = [...a, ...b, ...cross(a, b)];
   }
+  // AR try-on: the hand sets the turn of the model drawn over the camera picture (canvas with data-ar).
+  const arPose = {};
+  const setPose = (key, R) => { arPose[key] = R; };
   const zoom = (key, f) => { const p = pose(key, spin()); p.zoom = Math.min(1.8, Math.max(0.6, p.zoom * f)); };
   const reset = (key) => { delete turned[key]; };
 
@@ -281,7 +284,8 @@ const Nova3D = (() => {
     if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
     const { b, n } = buffer(key);
     const mine = cv.dataset.big !== undefined && turned[key];
-    const R = mine ? mine.R : mul(tilt(key), ry(-0.5 + spin()));
+    const ar = cv.dataset.ar !== undefined && arPose[key];
+    const R = ar || (mine ? mine.R : mul(tilt(key), ry(-0.5 + spin())));
     gl.viewport(0, 0, w, h); gl.scissor(0, 0, w, h);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.bindBuffer(gl.ARRAY_BUFFER, b);
@@ -324,7 +328,7 @@ const Nova3D = (() => {
   let ok = false;
   try { ok = init(); } catch (err) { console.error('3D is not available:', err); }
   if (ok) requestAnimationFrame(frame);
-  return { ok, rotate, zoom, reset, models: Object.keys(BUILD) };
+  return { ok, rotate, zoom, reset, setPose, models: Object.keys(BUILD) };
 })();
 
 // The 3D model of a product or category; its flat drawing is the fallback when WebGL is missing.
